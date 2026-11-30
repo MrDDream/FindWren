@@ -160,6 +160,60 @@ pub struct RecentFile {
     pub at: i64,
 }
 
+/// Partie des paramètres qui concerne le moteur d'indexation. En mode service, c'est le service
+/// qui la conserve (`%ProgramData%\FindWren\moteur.json`) ; le reste appartient à l'interface.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct EngineSettings {
+    pub volumes: Vec<VolumeConfig>,
+    pub exclusions: Vec<Exclusion>,
+    pub include_hidden: bool,
+    pub index_content: bool,
+    pub compute_hashes: bool,
+    pub index_new_drives: bool,
+}
+
+impl Default for EngineSettings {
+    fn default() -> Self {
+        Settings::default().engine_part()
+    }
+}
+
+impl EngineSettings {
+    /// Paramètres complets équivalents (valeurs par défaut pour la partie interface), pour le moteur.
+    pub fn to_settings(&self) -> Settings {
+        let mut s = Settings::default();
+        s.set_engine_part(self.clone());
+        s
+    }
+
+    /// Ajoute les lecteurs découverts qui ne sont pas encore configurés ; renvoie leurs clés.
+    pub fn discover_volumes(&mut self) -> Vec<String> {
+        let mut s = self.to_settings();
+        let added = s.discover_volumes();
+        *self = s.engine_part();
+        added
+    }
+
+    pub fn load(path: &Path) -> Option<EngineSettings> {
+        let b = std::fs::read(path).ok()?;
+        match serde_json::from_slice::<EngineSettings>(&b) {
+            Ok(mut s) => {
+                s.discover_volumes();
+                Some(s)
+            }
+            Err(e) => {
+                log::warn!("paramètres du moteur illisibles ({e})");
+                None
+            }
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        crate::util::write_atomic(path, &serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?)
+    }
+}
+
 /// Version du format des paramètres (migrations dans [`Settings::load`]).
 pub const SETTINGS_VERSION: u32 = 2;
 
@@ -211,6 +265,10 @@ impl Settings {
     pub fn discover_volumes(&mut self) -> Vec<String> {
         let mut added = Vec::new();
         let first_run = self.volumes.is_empty();
+        // Hors Windows (développement), le dossier personnel n'est proposé qu'au premier lancement.
+        if cfg!(not(windows)) && !first_run {
+            return added;
+        }
         for d in list_drives() {
             if self.volumes.iter().any(|v| v.key.eq_ignore_ascii_case(&d.key)) {
                 continue;
@@ -237,6 +295,26 @@ impl Settings {
             self.volumes.push(VolumeConfig { key: d.key, label, enabled, kind: d.kind, fs: d.fs, rescan_minutes: 15 });
         }
         added
+    }
+
+    pub fn engine_part(&self) -> EngineSettings {
+        EngineSettings {
+            volumes: self.volumes.clone(),
+            exclusions: self.exclusions.clone(),
+            include_hidden: self.options.include_hidden,
+            index_content: self.options.index_content,
+            compute_hashes: self.options.compute_hashes,
+            index_new_drives: self.options.index_new_drives,
+        }
+    }
+
+    pub fn set_engine_part(&mut self, e: EngineSettings) {
+        self.volumes = e.volumes;
+        self.exclusions = e.exclusions;
+        self.options.include_hidden = e.include_hidden;
+        self.options.index_content = e.index_content;
+        self.options.compute_hashes = e.compute_hashes;
+        self.options.index_new_drives = e.index_new_drives;
     }
 
     /// Met à niveau des paramètres enregistrés par une version précédente.
@@ -302,6 +380,13 @@ pub struct Paths {
 }
 
 impl Paths {
+    /// Dossier commun du service (`%ProgramData%\FindWren`) : paramètres du moteur et index.
+    pub fn service_paths() -> Paths {
+        let base =
+            std::env::var_os("ProgramData").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("FindWren");
+        Paths { config: base.clone(), data: base }
+    }
+
     pub fn default_paths() -> Paths {
         let config = dirs::config_dir().unwrap_or_else(std::env::temp_dir).join("FindWren");
         let data = dirs::data_local_dir().unwrap_or_else(std::env::temp_dir).join("FindWren");
@@ -310,6 +395,10 @@ impl Paths {
 
     pub fn settings_file(&self) -> PathBuf {
         self.config.join("config.json")
+    }
+    /// Paramètres du moteur conservés par le service.
+    pub fn engine_file(&self) -> PathBuf {
+        self.config.join("moteur.json")
     }
     pub fn index_dir(&self) -> PathBuf {
         self.data.join("index")

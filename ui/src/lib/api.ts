@@ -168,6 +168,13 @@ export interface DeleteCheck {
   protected: [string, string][];
 }
 
+export interface ServiceState {
+  /** `service` : moteur dans le service Windows ; `local` : moteur intégré à l'application. */
+  mode: 'service' | 'local';
+  connected: boolean;
+  installed: boolean;
+}
+
 export interface ShortcutError {
   action: string;
   keys: string;
@@ -194,6 +201,8 @@ export const api = {
   deleteCheck: (paths: string[]) => invoke<DeleteCheck>('delete_check', { paths }),
   deletePaths: (paths: string[]) => invoke<BatchReport>('delete_paths', { paths }),
   shortcutErrors: () => invoke<ShortcutError[]>('shortcut_errors'),
+  serviceState: () => invoke<ServiceState>('service_state'),
+  serviceStart: () => invoke<void>('service_start'),
   move: (paths: string[], dest: string) => invoke<BatchReport>('move_paths', { paths, dest }),
   rename: (path: string, name: string) => invoke<string>('rename_path', { path, name }),
   copyImage: (path: string) => invoke<void>('copy_image', { path }),

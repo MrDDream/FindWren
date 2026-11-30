@@ -9,6 +9,8 @@ node_modules/
 
 # Tauri
 /src-tauri/gen/schemas/
+# Service embarqué : copié par la CI avant `tauri build`
+/src-tauri/binaries/
 
 # Secrets
 .env

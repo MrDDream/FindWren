@@ -11,7 +11,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use parking_lot::{Mutex, RwLock};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::backend::walk::{self, ScanOptions};
 use crate::config::{Paths, Settings, VolumeConfig};
@@ -19,7 +19,7 @@ use crate::exclusions::Exclusions;
 use crate::index::{Index, VolumeInfo, VolumeKind};
 use crate::volumes::DriveKind;
 
-#[derive(Debug, Clone, Serialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct VolumeStatus {
     pub key: String,
@@ -33,7 +33,7 @@ pub struct VolumeStatus {
     pub error: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct IndexStatus {
     /// `loading`, `indexing`, `ready`.

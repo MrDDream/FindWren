@@ -1,5 +1,5 @@
 // État global de la fenêtre principale : onglets, paramètres, état de l'index.
-import { api, on, type Filters, type IndexStatus, type Settings, type ShortcutError, type SideVolume, type SortKey } from './api';
+import { api, on, type Filters, type IndexStatus, type ServiceState, type Settings, type ShortcutError, type SideVolume, type SortKey } from './api';
 import { ACCENTS } from './filetypes';
 import { debounce } from './format';
 import { loadKeyboardLayout, shortcutLabel } from './keys';
@@ -45,6 +45,8 @@ class AppStore {
   maximized = $state(false);
   /** Message central du pied de page, fourni par la vue active. */
   footer = $state('');
+  /** Liaison avec le moteur (service Windows ou moteur intégré). */
+  service = $state<ServiceState | null>(null);
   /** Raccourcis globaux refusés par Windows (déjà pris par une autre application…). */
   shortcutErrors = $state<ShortcutError[]>([]);
   /** Une combinaison est en cours de saisie dans les paramètres : les raccourcis sont suspendus. */
@@ -82,6 +84,14 @@ class AppStore {
     this.restoreTabs();
     loadKeyboardLayout().then(() => (this.layoutReady = true));
     api.shortcutErrors().then((e) => (this.shortcutErrors = e)).catch(() => {});
+    api.serviceState().then((s) => (this.service = s)).catch(() => {});
+    on<ServiceState>('service-state', (s) => {
+      this.service = s;
+      if (s.connected) {
+        api.indexStatus().then((st) => (this.status = st)).catch(() => {});
+        api.settingsGet().then((x) => (this.settings = x)).catch(() => {});
+      }
+    });
     on<ShortcutError[]>('shortcut-errors', (e) => {
       const before = new Set(this.shortcutErrors.map((x) => x.keys));
       this.shortcutErrors = e;
@@ -269,6 +279,16 @@ class AppStore {
     const id = Date.now() + Math.random();
     this.toasts.push({ id, text, kind });
     setTimeout(() => (this.toasts = this.toasts.filter((t) => t.id !== id)), kind === 'error' ? 6000 : 3500);
+  }
+
+  /** Démarre le service FindWren (Windows demande l'autorisation). */
+  async startService() {
+    try {
+      await api.serviceStart();
+      this.toast('Démarrage du service…');
+    } catch (e) {
+      this.toast(String(e), 'error');
+    }
   }
 
   async saveSettings(next: Settings) {

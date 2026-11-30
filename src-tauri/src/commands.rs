@@ -7,11 +7,13 @@ use std::sync::Arc;
 use findwren_core::config::Settings;
 use findwren_core::dupes::DupMode;
 use findwren_core::volumes::{space, DriveKind};
-use findwren_core::{row, IndexStatus, Row};
+use findwren_core::{IndexStatus, Row};
+use findwren_host::{ContentStatus, DupesSnapshot, Request, SearchRequest, SearchResponse};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 
-use crate::state::{AppState, ContentStatus, DupesSnapshot, SearchRequest, SearchResponse};
+use crate::backend::ServiceState;
+use crate::state::AppState;
 use crate::{fileops, shortcuts, system};
 
 type St<'a> = State<'a, Arc<AppState>>;
@@ -23,7 +25,7 @@ fn now() -> i64 {
 #[tauri::command]
 pub async fn search(state: St<'_>, req: SearchRequest) -> Result<SearchResponse, String> {
     let st = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || st.run_search(req)).await.map_err(|e| e.to_string())
+    tauri::async_runtime::spawn_blocking(move || st.search(req)).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -31,17 +33,30 @@ pub async fn rows(state: St<'_>, tab: String, offset: usize, limit: usize) -> Re
     let st = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || st.rows(&tab, offset, limit.min(10_000)))
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
 pub fn close_tab(state: St<'_>, tab: String) {
-    state.close_tab(&tab);
+    state.notify(Request::CloseTab { tab });
 }
 
 #[tauri::command]
-pub fn index_status(state: St<'_>) -> IndexStatus {
-    state.engine.status()
+pub async fn index_status(state: St<'_>) -> Result<IndexStatus, String> {
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || st.status()).await.map_err(|e| e.to_string())?
+}
+
+/// Liaison avec le moteur (service Windows ou moteur intégré).
+#[tauri::command]
+pub fn service_state(state: St<'_>) -> ServiceState {
+    state.backend.state()
+}
+
+/// Démarre le service (demande d'élévation à Windows).
+#[tauri::command]
+pub fn service_start() -> Result<(), String> {
+    system::start_service()
 }
 
 #[derive(Serialize)]
@@ -100,20 +115,14 @@ pub fn settings_set(app: AppHandle, state: St<'_>, mut settings: Settings) -> Re
     *state.settings.write() = settings.clone();
     state.save_settings();
 
-    if old.volumes != settings.volumes || old.exclusions != settings.exclusions {
-        state.engine.configure_async(&settings);
+    if old.engine_part() != settings.engine_part() {
+        state.backend.call(Request::SetSettings(settings.engine_part()))?;
     }
     if old.shortcuts != settings.shortcuts {
         state.register_shortcuts();
     }
     if old.options.start_with_windows != settings.options.start_with_windows {
         system::set_autostart(settings.options.start_with_windows)?;
-    }
-    if old.options.index_content != settings.options.index_content {
-        state.inner().set_content_enabled(settings.options.index_content);
-    }
-    if old.options.include_hidden != settings.options.include_hidden {
-        let _ = app.emit("index-changed", ());
     }
     if old.appearance != settings.appearance {
         let _ = app.emit("appearance", &settings.appearance);
@@ -147,10 +156,10 @@ pub fn recent_queries_clear(state: St<'_>) {
 
 /// Fichiers ouverts récemment (lanceur, portée « Récents »).
 #[tauri::command]
-pub fn recent_files(state: St<'_>) -> Vec<Row> {
-    let list = state.settings.read().recent_files.clone();
-    let idx = state.engine.index.read();
-    list.iter().filter_map(|r| idx.resolve_path(&r.path).and_then(|e| row(&idx, e, None))).collect()
+pub async fn recent_files(state: St<'_>) -> Result<Vec<Row>, String> {
+    let st = state.inner().clone();
+    let list: Vec<String> = st.settings.read().recent_files.iter().map(|r| r.path.clone()).collect();
+    tauri::async_runtime::spawn_blocking(move || st.resolve(list)).await.map_err(|e| e.to_string())?
 }
 
 fn remember_opened(state: &AppState, path: &str) {
@@ -179,15 +188,9 @@ pub fn open_with(path: String) -> Result<(), String> {
 
 /// Retire des chemins de l'index (après corbeille, déplacement…).
 fn forget(state: &AppState, paths: &[String]) {
-    let mut idx = state.engine.index.write();
-    for p in paths {
-        if let Some(r) = idx.resolve_path(p) {
-            if let Some(v) = idx.volume_mut(r.vol()) {
-                v.remove(r.idx());
-            }
-        }
+    if !paths.is_empty() {
+        state.notify(Request::Forget { paths: paths.to_vec() });
     }
-    idx.bump();
 }
 
 #[derive(Serialize, Default)]
@@ -315,7 +318,9 @@ pub async fn move_paths(
             }
         }
         forget(&st, &rep.done);
-        st.engine.notify_created(&created);
+        if !created.is_empty() {
+            st.notify(Request::Created { paths: created.iter().map(|p| p.to_string_lossy().into_owned()).collect() });
+        }
         let _ = app.emit("index-changed", ());
         rep
     })
@@ -327,19 +332,10 @@ pub async fn move_paths(
 pub fn rename_path(app: AppHandle, state: St<'_>, path: String, name: String) -> Result<String, String> {
     check_protected(&state, &path)?;
     let dest = fileops::rename(Path::new(&path), &name)?;
-    let name = dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    {
-        let mut idx = state.engine.index.write();
-        if let Some(r) = idx.resolve_path(&path) {
-            if let Some(v) = idx.volume_mut(r.vol()) {
-                let parent = v.parent(r.idx());
-                v.rename(r.idx(), parent, &name);
-            }
-        }
-        idx.bump();
-    }
+    let new_path = dest.to_string_lossy().into_owned();
+    state.notify(Request::Renamed { path, new_path: new_path.clone() });
     let _ = app.emit("index-changed", ());
-    Ok(dest.to_string_lossy().into_owned())
+    Ok(new_path)
 }
 
 /// Copie l'image dans le presse-papiers.
@@ -374,10 +370,10 @@ pub fn image_info(path: String) -> Option<ImageInfo> {
 }
 
 #[tauri::command]
-pub fn rebuild_index(state: St<'_>) {
-    let settings = state.settings.read().clone();
-    state.engine.rebuild(&settings);
+pub fn rebuild_index(state: St<'_>) -> Result<(), String> {
+    state.backend.call(Request::Rebuild)?;
     state.thumbs.clear();
+    Ok(())
 }
 
 /// Exporte les résultats d'un onglet en CSV (séparateur « ; » pour Excel en français).
@@ -391,7 +387,7 @@ pub async fn export_csv(state: St<'_>, tab: String, dest: String) -> Result<usiz
         // Par lots : jamais plus de 10 000 lignes en mémoire, verrou de l'index tenu brièvement.
         let mut written = 0usize;
         loop {
-            let rows = st.rows(&tab, written, 10_000);
+            let rows = st.rows(&tab, written, 10_000)?;
             if rows.is_empty() {
                 break;
             }
@@ -419,23 +415,24 @@ pub async fn export_csv(state: St<'_>, tab: String, dest: String) -> Result<usiz
 }
 
 #[tauri::command]
-pub fn dupes_start(state: St<'_>, mode: DupMode) {
-    state.inner().dupes_start(mode);
+pub fn dupes_start(state: St<'_>, mode: DupMode) -> Result<(), String> {
+    state.backend.call(Request::DupesStart { mode }).map(|_| ())
 }
 
 #[tauri::command]
-pub fn dupes_cancel(state: St<'_>) {
-    state.dupes_cancel();
+pub fn dupes_cancel(state: St<'_>) -> Result<(), String> {
+    state.backend.call(Request::DupesCancel).map(|_| ())
 }
 
 #[tauri::command]
-pub fn dupes_state(state: St<'_>) -> DupesSnapshot {
-    state.dupes_snapshot(true)
+pub async fn dupes_state(state: St<'_>) -> Result<DupesSnapshot, String> {
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || st.dupes(true)).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub fn content_status(state: St<'_>) -> ContentStatus {
-    state.content_snapshot()
+pub fn content_status(state: St<'_>) -> Result<ContentStatus, String> {
+    state.content()
 }
 
 #[derive(Serialize)]

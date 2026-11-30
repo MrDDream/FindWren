@@ -1,0 +1,23 @@
+[package]
+name = "findwren-host"
+description = "Hôte du moteur FindWren : onglets de recherche, doublons, contenu, et protocole client/serveur"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+findwren-core = { path = "../findwren-core" }
+anyhow.workspace = true
+log.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+interprocess = "2.4"
+
+[target.'cfg(windows)'.dependencies]
+widestring = "1"
+
+[dev-dependencies]
+tempfile = "3"

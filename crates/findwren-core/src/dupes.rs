@@ -31,14 +31,14 @@ pub enum DupMode {
     Name,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DupCopy {
     pub id: u64,
     pub path: String,
     pub mtime: i64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DupGroup {
     pub name: String,
     pub ext: String,

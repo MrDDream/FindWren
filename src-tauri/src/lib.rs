@@ -1,5 +1,6 @@
 //! Application FindWren : fenêtres, zone de notification, raccourci global et commandes.
 
+mod backend;
 mod commands;
 mod fileops;
 mod shortcuts;
@@ -10,8 +11,6 @@ mod thumbs;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use findwren_core::config::{Paths, Settings};
-use findwren_core::{Engine, EngineEvent};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent};
@@ -134,49 +133,15 @@ pub fn run() {
         })
         .setup(move |app| {
             let handle = app.handle().clone();
-            let paths = Paths::default_paths();
-            let settings = Settings::load(&paths.settings_file());
-            let _ = settings.save(&paths.settings_file());
-
-            let emit_handle = handle.clone();
-            let engine = Engine::start(
-                paths.clone(),
-                &settings,
-                Arc::new(move |ev| match ev {
-                    EngineEvent::Status(s) => {
-                        let _ = emit_handle.emit("index-status", s);
-                    }
-                    EngineEvent::Changed => {
-                        let _ = emit_handle.emit("index-changed", ());
-                    }
-                }),
-            );
-            let state = Arc::new(AppState::new(handle.clone(), engine, paths, settings.clone()));
+            let state = AppState::start(handle.clone());
             app.manage(state.clone());
-            state.watch_drives();
-
             state.register_shortcuts();
             if let Err(e) = build_tray(&handle) {
                 log::warn!("zone de notification indisponible : {e}");
             }
-            if settings.options.index_content {
-                state.set_content_enabled(true);
-            }
-            // Le démarrage automatique suit le paramètre (tâche planifiée sous Windows).
-            if let Err(e) = system::set_autostart(settings.options.start_with_windows) {
+            // Le démarrage automatique suit le paramètre (clé Run de l'utilisateur sous Windows).
+            if let Err(e) = system::set_autostart(state.settings.read().options.start_with_windows) {
                 log::warn!("démarrage automatique : {e}");
-            }
-            // Analyse des doublons en tâche de fond une fois l'index prêt.
-            if settings.options.compute_hashes {
-                let st = state.clone();
-                std::thread::spawn(move || {
-                    while st.engine.status().state != "ready" {
-                        std::thread::sleep(std::time::Duration::from_secs(3));
-                    }
-                    if !st.dupes.lock().running {
-                        st.dupes_start(findwren_core::dupes::DupMode::Hash);
-                    }
-                });
             }
             if !start_hidden {
                 show_main(&handle);
@@ -224,6 +189,8 @@ pub fn run() {
             commands::delete_check,
             commands::delete_paths,
             commands::shortcut_errors,
+            commands::service_state,
+            commands::service_start,
             commands::move_paths,
             commands::rename_path,
             commands::copy_image,
@@ -245,9 +212,7 @@ pub fn run() {
     app.run(|app, event| {
         if let RunEvent::Exit = event {
             if let Some(st) = app.try_state::<Arc<AppState>>() {
-                st.dupes_cancel();
-                st.engine.shutdown();
-                let _ = st.hash_cache.lock().save(&st.paths.hashes_file());
+                st.backend.shutdown();
             }
         }
     });

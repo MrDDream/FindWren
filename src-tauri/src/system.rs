@@ -9,33 +9,32 @@ fn hidden(cmd: &mut Command) -> &mut Command {
     cmd.creation_flags(CREATE_NO_WINDOW)
 }
 
-/// Active ou désactive le lancement à l'ouverture de session.
+/// Active ou désactive le lancement à l'ouverture de session (clé `Run` de l'utilisateur).
 ///
-/// Sous Windows on passe par une tâche planifiée « avec les privilèges les plus élevés » :
-/// FindWren a besoin des droits administrateur et une simple clé `Run` afficherait l'invite UAC
-/// à chaque démarrage.
+/// L'interface n'a plus besoin des droits administrateur (le service s'en charge) : une simple
+/// clé de registre suffit, sans invite UAC ni tâche planifiée.
 #[cfg(windows)]
 pub fn set_autostart(enabled: bool) -> Result<(), String> {
     if cfg!(debug_assertions) {
-        return Ok(()); // jamais de tâche planifiée pointant vers un exécutable de développement
+        return Ok(()); // jamais de démarrage automatique pointant vers un exécutable de développement
     }
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    const KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
     let out = if enabled {
-        hidden(Command::new("schtasks").args([
-            "/Create",
-            "/F",
-            "/TN",
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        hidden(Command::new("reg").args([
+            "add",
+            KEY,
+            "/v",
             "FindWren",
-            "/SC",
-            "ONLOGON",
-            "/RL",
-            "HIGHEST",
-            "/TR",
+            "/t",
+            "REG_SZ",
+            "/d",
             &format!("\"{}\" --hidden", exe.display()),
+            "/f",
         ]))
         .output()
     } else {
-        hidden(Command::new("schtasks").args(["/Delete", "/F", "/TN", "FindWren"])).output()
+        hidden(Command::new("reg").args(["delete", KEY, "/v", "FindWren", "/f"])).output()
     }
     .map_err(|e| e.to_string())?;
     if out.status.success() || !enabled {
@@ -43,6 +42,42 @@ pub fn set_autostart(enabled: bool) -> Result<(), String> {
     } else {
         Err(String::from_utf8_lossy(&out.stderr).trim().to_owned())
     }
+}
+
+/// Démarre le service FindWren (Windows demande l'autorisation administrateur).
+#[cfg(windows)]
+pub fn start_service() -> Result<(), String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let svc = exe.with_file_name("findwren-service.exe");
+    if !svc.exists() {
+        return Err("findwren-service.exe introuvable : réinstallez FindWren".into());
+    }
+    let w = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+    let (verb, file, args) = (w("runas"), w(&svc.to_string_lossy()), w("start"));
+    let h = unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(file.as_ptr()),
+            PCWSTR(args.as_ptr()),
+            PCWSTR::null(),
+            SW_HIDE,
+        )
+    };
+    // Valeur > 32 : succès (convention historique de ShellExecute).
+    if h.0 as isize > 32 {
+        Ok(())
+    } else {
+        Err("Démarrage du service refusé ou annulé".into())
+    }
+}
+
+#[cfg(not(windows))]
+pub fn start_service() -> Result<(), String> {
+    Err("Le service n'existe que sous Windows".into())
 }
 
 #[cfg(not(windows))]

@@ -19,7 +19,7 @@ pub mod util;
 pub mod volumes;
 
 pub use categories::{BigCategory, Category};
-pub use config::{Paths, Settings};
+pub use config::{EngineSettings, Paths, Settings};
 pub use engine::{Engine, EngineEvent, IndexStatus};
 pub use index::{EntryRef, Index};
 pub use query::{parse, Now, Query, UiFilters};

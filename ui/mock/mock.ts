@@ -249,6 +249,8 @@ mockIPC(
         return { width: 1920, height: 1080 };
       case 'shortcut_errors':
         return [];
+      case 'service_state':
+        return { mode: 'service', connected: true, installed: true };
       case 'delete_check': {
         const paths = (a.paths as string[]) ?? [];
         return {

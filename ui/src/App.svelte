@@ -55,6 +55,12 @@
 
 <div class="app">
   <TitleBar />
+  {#if store.service?.mode === 'service' && !store.service.connected}
+    <div class="svc" role="alert">
+      <span>Le service FindWren est arrêté : la recherche est indisponible.</span>
+      <button type="button" class="btn small" onclick={() => store.startService()}>Démarrer le service</button>
+    </div>
+  {/if}
   <div class="workspace">
     {#if tab}
       {#if tab.kind === 'settings'}
@@ -82,6 +88,17 @@
 </div>
 
 <style>
+  .svc {
+    flex: none;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 12px;
+    padding: 8px 16px;
+    background: var(--danger-soft);
+    color: var(--danger-text);
+    font-size: 13px;
+  }
   .app {
     height: 100vh;
     display: flex;

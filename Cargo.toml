@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/findwren-core", "src-tauri"]
+members = ["crates/findwren-core", "crates/findwren-host", "crates/findwren-service", "src-tauri"]
 
 [workspace.package]
 version = "0.1.0"

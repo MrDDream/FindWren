@@ -15,6 +15,7 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 findwren-core = { path = "../crates/findwren-core" }
+findwren-host = { path = "../crates/findwren-host" }
 anyhow.workspace = true
 log.workspace = true
 parking_lot.workspace = true
@@ -37,7 +38,8 @@ xxhash-rust = { version = "0.8", features = ["xxh3"] }
 percent-encoding = "2"
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-service = "0.8"
 
 [dev-dependencies]
 tempfile = "3"

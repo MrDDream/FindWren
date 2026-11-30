@@ -1,0 +1,17 @@
+[package]
+name = "findwren-service"
+description = "Service Windows de FindWren : indexation en arrière-plan avec les droits nécessaires à la lecture NTFS"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+findwren-core = { path = "../findwren-core" }
+findwren-host = { path = "../findwren-host" }
+anyhow.workspace = true
+log.workspace = true
+env_logger = "0.11"
+
+[target.'cfg(windows)'.dependencies]
+windows-service = "0.8"

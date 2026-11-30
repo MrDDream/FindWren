@@ -48,7 +48,9 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["nsis", "msi"],
+    "targets": [
+      "nsis"
+    ],
     "publisher": "MrDDream",
     "copyright": "© 2026 MrDDream",
     "category": "Utility",
@@ -62,12 +64,12 @@
     ],
     "windows": {
       "nsis": {
-        "languages": ["French", "English"],
+        "languages": [
+          "French",
+          "English"
+        ],
         "displayLanguageSelector": false,
         "installMode": "perMachine"
-      },
-      "wix": {
-        "language": "fr-FR"
       }
     }
   }

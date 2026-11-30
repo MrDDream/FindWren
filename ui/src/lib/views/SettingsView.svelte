@@ -232,10 +232,19 @@
               </div>
             </section>
 
-            {#if status && !status.admin}
+            {#if store.service?.mode === 'service' && !store.service.connected}
               <div class="warn">
                 <Icon name="shield" size={18} />
-                <span>La lecture directe NTFS demande les droits administrateur : les volumes sont analysés de façon classique (plus lent, sans suivi en temps réel). Relancez FindWren en tant qu'administrateur.</span>
+                <span style="flex: 1">Le service FindWren est arrêté : l'index n'est plus tenu à jour et la recherche est indisponible.</span>
+                <button type="button" class="btn" onclick={() => store.startService()}>Démarrer le service</button>
+              </div>
+            {:else if store.service?.mode === 'local' && status && !status.admin}
+              <div class="warn">
+                <Icon name="shield" size={18} />
+                <span>
+                  Le service FindWren n'est pas installé : les volumes sont analysés de façon classique (plus lent, sans suivi en temps réel). Réinstallez FindWren pour
+                  profiter de la lecture directe NTFS.
+                </span>
               </div>
             {/if}
 

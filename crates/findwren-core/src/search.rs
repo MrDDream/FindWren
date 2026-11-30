@@ -436,7 +436,7 @@ pub fn sort_refs(index: &Index, refs: &mut [EntryRef], key: SortKey, desc: bool,
 }
 
 /// Ligne envoyée à l'interface.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Row {
     pub id: u64,
     pub name: String,
