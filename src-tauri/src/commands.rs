@@ -1,7 +1,7 @@
 //! Commandes appelées par l'interface.
 
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use findwren_core::config::Settings;
@@ -12,7 +12,7 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::state::{AppState, ContentStatus, DupesSnapshot, SearchRequest, SearchResponse};
-use crate::{shortcuts, system};
+use crate::{fileops, shortcuts, system};
 
 type St<'a> = State<'a, Arc<AppState>>;
 
@@ -104,7 +104,7 @@ pub fn settings_set(app: AppHandle, state: St<'_>, mut settings: Settings) -> Re
         state.engine.configure_async(&settings);
     }
     if old.shortcuts != settings.shortcuts {
-        shortcuts::register(&app, &settings);
+        state.register_shortcuts();
     }
     if old.options.start_with_windows != settings.options.start_with_windows {
         system::set_autostart(settings.options.start_with_windows)?;
@@ -119,6 +119,12 @@ pub fn settings_set(app: AppHandle, state: St<'_>, mut settings: Settings) -> Re
         let _ = app.emit("appearance", &settings.appearance);
     }
     Ok(())
+}
+
+/// Raccourcis globaux qui n'ont pas pu être enregistrés.
+#[tauri::command]
+pub fn shortcut_errors(state: St<'_>) -> Vec<shortcuts::ShortcutError> {
+    state.shortcut_errors.lock().clone()
 }
 
 #[tauri::command]
@@ -184,22 +190,92 @@ fn forget(state: &AppState, paths: &[String]) {
     idx.bump();
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct BatchReport {
     done: Vec<String>,
     failed: Vec<(String, String)>,
+    /// Avertissements (copie réussie mais original conservé…).
+    warnings: Vec<(String, String)>,
 }
 
+/// Refuse les éléments protégés (Windows, programmes, racines), sauf si l'utilisateur l'a autorisé.
+fn check_protected(state: &AppState, path: &str) -> Result<(), String> {
+    if state.settings.read().options.allow_system_changes {
+        return Ok(());
+    }
+    match fileops::protection(path) {
+        Some(why) => Err(why),
+        None => Ok(()),
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteCheck {
+    /// Sur un lecteur sans corbeille (réseau, clé USB) : la suppression serait définitive.
+    permanent: Vec<String>,
+    /// Refusés : éléments protégés, avec la raison.
+    protected: Vec<(String, String)>,
+}
+
+/// À appeler avant une suppression, pour afficher la bonne confirmation.
+#[tauri::command]
+pub fn delete_check(state: St<'_>, paths: Vec<String>) -> DeleteCheck {
+    let mut out = DeleteCheck { permanent: Vec::new(), protected: Vec::new() };
+    for p in paths {
+        if let Err(why) = check_protected(&state, &p) {
+            out.protected.push((p, why));
+        } else if !fileops::has_recycle_bin(&p) {
+            out.permanent.push(p);
+        }
+    }
+    out
+}
+
+/// Met à la corbeille. Les éléments d'un lecteur sans corbeille ne sont jamais supprimés ici :
+/// ils sont renvoyés en échec, l'interface demande alors une suppression définitive explicite.
 #[tauri::command]
 pub async fn trash_paths(app: AppHandle, state: St<'_>, paths: Vec<String>) -> Result<BatchReport, String> {
     let st = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let mut rep = BatchReport { done: Vec::new(), failed: Vec::new() };
+        let mut rep = BatchReport::default();
         for p in paths {
+            if let Err(why) = check_protected(&st, &p) {
+                rep.failed.push((p, why));
+                continue;
+            }
+            if !fileops::has_recycle_bin(&p) {
+                rep.failed.push((p, "Pas de corbeille sur ce lecteur".into()));
+                continue;
+            }
             match trash::delete(&p) {
                 Ok(()) => rep.done.push(p),
                 Err(e) => rep.failed.push((p, e.to_string())),
+            }
+        }
+        forget(&st, &rep.done);
+        let _ = app.emit("index-changed", ());
+        rep
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+/// Suppression définitive (Maj+Suppr, ou lecteur sans corbeille), après confirmation.
+#[tauri::command]
+pub async fn delete_paths(app: AppHandle, state: St<'_>, paths: Vec<String>) -> Result<BatchReport, String> {
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut rep = BatchReport::default();
+        for p in paths {
+            if let Err(why) = check_protected(&st, &p) {
+                rep.failed.push((p, why));
+                continue;
+            }
+            match fileops::delete_permanently(Path::new(&p)) {
+                Ok(()) => rep.done.push(p),
+                Err(e) => rep.failed.push((p, e)),
             }
         }
         forget(&st, &rep.done);
@@ -219,14 +295,27 @@ pub async fn move_paths(
 ) -> Result<BatchReport, String> {
     let st = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let mut rep = BatchReport { done: Vec::new(), failed: Vec::new() };
+        let mut rep = BatchReport::default();
+        let mut created = Vec::new();
         for p in paths {
-            match system::move_path(Path::new(&p), Path::new(&dest)) {
-                Ok(_) => rep.done.push(p),
+            if let Err(why) = check_protected(&st, &p) {
+                rep.failed.push((p, why));
+                continue;
+            }
+            match fileops::move_into(Path::new(&p), Path::new(&dest)) {
+                Ok(m) => {
+                    created.push(m.dest);
+                    if let Some(w) = m.warning {
+                        rep.warnings.push((p, w));
+                    } else {
+                        rep.done.push(p);
+                    }
+                }
                 Err(e) => rep.failed.push((p, e)),
             }
         }
         forget(&st, &rep.done);
+        st.engine.notify_created(&created);
         let _ = app.emit("index-changed", ());
         rep
     })
@@ -236,22 +325,15 @@ pub async fn move_paths(
 
 #[tauri::command]
 pub fn rename_path(app: AppHandle, state: St<'_>, path: String, name: String) -> Result<String, String> {
-    let name = name.trim();
-    if name.is_empty() || name.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|']) {
-        return Err("Nom invalide".into());
-    }
-    let src = PathBuf::from(&path);
-    let dest = src.with_file_name(name);
-    if dest.exists() {
-        return Err("Un élément porte déjà ce nom".into());
-    }
-    std::fs::rename(&src, &dest).map_err(|e| e.to_string())?;
+    check_protected(&state, &path)?;
+    let dest = fileops::rename(Path::new(&path), &name)?;
+    let name = dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     {
         let mut idx = state.engine.index.write();
         if let Some(r) = idx.resolve_path(&path) {
             if let Some(v) = idx.volume_mut(r.vol()) {
                 let parent = v.parent(r.idx());
-                v.rename(r.idx(), parent, name);
+                v.rename(r.idx(), parent, &name);
             }
         }
         idx.bump();
@@ -303,26 +385,34 @@ pub fn rebuild_index(state: St<'_>) {
 pub async fn export_csv(state: St<'_>, tab: String, dest: String) -> Result<usize, String> {
     let st = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let rows = st.rows(&tab, 0, usize::MAX >> 1);
         let mut w = std::io::BufWriter::new(std::fs::File::create(&dest).map_err(|e| e.to_string())?);
         let esc = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
         w.write_all("\u{feff}Nom;Dossier;Taille (octets);Modifié\r\n".as_bytes()).map_err(|e| e.to_string())?;
-        for r in &rows {
-            let date = chrono::DateTime::from_timestamp(r.mtime, 0)
-                .map(|d| d.format("%Y-%m-%d %H:%M:%S").to_string())
-                .unwrap_or_default();
-            write!(
-                w,
-                "{};{};{};{}\r\n",
-                esc(&r.name),
-                esc(&r.dir),
-                if r.is_dir { String::new() } else { r.size.to_string() },
-                date
-            )
-            .map_err(|e| e.to_string())?;
+        // Par lots : jamais plus de 10 000 lignes en mémoire, verrou de l'index tenu brièvement.
+        let mut written = 0usize;
+        loop {
+            let rows = st.rows(&tab, written, 10_000);
+            if rows.is_empty() {
+                break;
+            }
+            written += rows.len();
+            for r in &rows {
+                let date = chrono::DateTime::from_timestamp(r.mtime, 0)
+                    .map(|d| d.format("%Y-%m-%d %H:%M:%S").to_string())
+                    .unwrap_or_default();
+                write!(
+                    w,
+                    "{};{};{};{}\r\n",
+                    esc(&r.name),
+                    esc(&r.dir),
+                    if r.is_dir { String::new() } else { r.size.to_string() },
+                    date
+                )
+                .map_err(|e| e.to_string())?;
+            }
         }
         w.flush().map_err(|e| e.to_string())?;
-        Ok(rows.len())
+        Ok(written)
     })
     .await
     .map_err(|e| e.to_string())?

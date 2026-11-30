@@ -1,6 +1,7 @@
 //! Application FindWren : fenêtres, zone de notification, raccourci global et commandes.
 
 mod commands;
+mod fileops;
 mod shortcuts;
 mod state;
 mod system;
@@ -27,14 +28,26 @@ pub fn show_main(app: &AppHandle) {
     }
 }
 
-/// Ouvre ou ferme le lanceur rapide.
+/// Ouvre ou ferme le lanceur rapide, centré sur l'écran où se trouve le pointeur.
 pub fn toggle_launcher(app: &AppHandle) {
     let Some(w) = app.get_webview_window("launcher") else { return };
     if w.is_visible().unwrap_or(false) {
         let _ = w.hide();
         return;
     }
-    let _ = w.center();
+    let monitor = app.cursor_position().ok().and_then(|p| app.monitor_from_point(p.x, p.y).ok().flatten());
+    match (monitor, w.outer_size()) {
+        (Some(m), Ok(size)) => {
+            let (mp, ms) = (m.position(), m.size());
+            let x = mp.x + (ms.width as i32 - size.width as i32) / 2;
+            // Un peu au-dessus du centre, comme les lanceurs habituels.
+            let y = mp.y + (ms.height as i32 - size.height as i32) / 3;
+            let _ = w.set_position(tauri::PhysicalPosition::new(x, y));
+        }
+        _ => {
+            let _ = w.center();
+        }
+    }
     let _ = w.show();
     let _ = w.set_focus();
     let _ = app.emit_to("launcher", "launcher-open", ());
@@ -82,9 +95,16 @@ pub fn run() {
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| show_main(app)))
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
-                .with_handler(|app, _shortcut, event| {
-                    if event.state() == ShortcutState::Pressed {
-                        toggle_launcher(app);
+                .with_handler(|app, shortcut, event| {
+                    if event.state() != ShortcutState::Pressed {
+                        return;
+                    }
+                    let action = app
+                        .try_state::<Arc<AppState>>()
+                        .and_then(|st| shortcuts::action_of(&st.settings.read(), shortcut));
+                    match action.as_deref() {
+                        Some("launcher") | None => toggle_launcher(app),
+                        Some(_) => show_main(app),
                     }
                 })
                 .build(),
@@ -135,7 +155,7 @@ pub fn run() {
             app.manage(state.clone());
             state.watch_drives();
 
-            shortcuts::register(&handle, &settings);
+            state.register_shortcuts();
             if let Err(e) = build_tray(&handle) {
                 log::warn!("zone de notification indisponible : {e}");
             }
@@ -167,9 +187,17 @@ pub fn run() {
             WindowEvent::CloseRequested { api, .. } if window.label() == "main" => {
                 let app = window.app_handle();
                 let Some(st) = app.try_state::<Arc<AppState>>() else { return };
-                if !st.quitting.load(Ordering::SeqCst) && st.settings.read().options.close_to_tray {
-                    api.prevent_close();
+                if st.quitting.load(Ordering::SeqCst) {
+                    return;
+                }
+                api.prevent_close();
+                if st.settings.read().options.close_to_tray {
                     let _ = window.hide();
+                } else {
+                    // Sans zone de notification, fermer la fenêtre quitte l'application
+                    // (sinon le lanceur caché garderait un processus orphelin).
+                    st.quitting.store(true, Ordering::SeqCst);
+                    app.exit(0);
                 }
             }
             WindowEvent::Focused(false) if window.label() == "launcher" => {
@@ -193,6 +221,9 @@ pub fn run() {
             commands::reveal_path,
             commands::open_with,
             commands::trash_paths,
+            commands::delete_check,
+            commands::delete_paths,
+            commands::shortcut_errors,
             commands::move_paths,
             commands::rename_path,
             commands::copy_image,

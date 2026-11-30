@@ -102,6 +102,8 @@ pub struct AppState {
     content_cancel: Mutex<Option<Arc<AtomicBool>>>,
     pub thumbs: Thumbs,
     pub quitting: AtomicBool,
+    /// Raccourcis globaux refusés par le système.
+    pub shortcut_errors: Mutex<Vec<crate::shortcuts::ShortcutError>>,
 }
 
 fn counts_map(c: &[usize; 9]) -> HashMap<&'static str, usize> {
@@ -126,6 +128,7 @@ impl AppState {
             content_cancel: Mutex::new(None),
             thumbs,
             quitting: AtomicBool::new(false),
+            shortcut_errors: Mutex::new(Vec::new()),
             paths,
         }
     }
@@ -149,6 +152,14 @@ impl AppState {
             st.engine.configure_async(&settings);
             let _ = st.app.emit("settings-changed", &settings);
         });
+    }
+
+    /// (Ré)enregistre les raccourcis globaux et prévient l'interface de ceux qui sont refusés.
+    pub fn register_shortcuts(&self) {
+        let settings = self.settings.read().clone();
+        let errors = crate::shortcuts::register(&self.app, &settings);
+        *self.shortcut_errors.lock() = errors.clone();
+        let _ = self.app.emit("shortcut-errors", &errors);
     }
 
     pub fn save_settings(&self) {

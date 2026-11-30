@@ -1,6 +1,5 @@
-//! Intégration système : démarrage avec Windows, déplacement de fichiers, « Ouvrir avec ».
+//! Intégration système : démarrage avec Windows, « Ouvrir avec ».
 
-use std::path::Path;
 use std::process::Command;
 
 #[cfg(windows)]
@@ -63,29 +62,4 @@ pub fn open_with(path: &str) -> Result<(), String> {
 #[cfg(not(windows))]
 pub fn open_with(path: &str) -> Result<(), String> {
     Command::new("xdg-open").arg(path).spawn().map(|_| ()).map_err(|e| e.to_string())
-}
-
-/// Déplace un fichier ou un dossier, y compris d'un volume à l'autre (copie puis suppression).
-pub fn move_path(src: &Path, dest_dir: &Path) -> Result<std::path::PathBuf, String> {
-    let name = src.file_name().ok_or("nom de fichier invalide")?;
-    let mut dest = dest_dir.join(name);
-    // Évite d'écraser : « nom (2).ext ».
-    if dest.exists() {
-        let stem = src.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        let ext = src.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
-        let mut k = 2;
-        while dest.exists() {
-            dest = dest_dir.join(format!("{stem} ({k}){ext}"));
-            k += 1;
-        }
-    }
-    match std::fs::rename(src, &dest) {
-        Ok(()) => Ok(dest),
-        Err(_) if src.is_file() => {
-            std::fs::copy(src, &dest).map_err(|e| e.to_string())?;
-            std::fs::remove_file(src).map_err(|e| e.to_string())?;
-            Ok(dest)
-        }
-        Err(e) => Err(e.to_string()),
-    }
 }

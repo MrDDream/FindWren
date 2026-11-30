@@ -35,3 +35,9 @@ imagesize = "0.13"
 arboard = { version = "3.4", default-features = false, features = ["image-data"] }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 percent-encoding = "2"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+
+[dev-dependencies]
+tempfile = "3"

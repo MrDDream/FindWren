@@ -372,6 +372,75 @@ impl Engine {
         self.changed(1);
     }
 
+    /// Ajoute à l'index des éléments que FindWren vient de créer (déplacement, copie) sur un volume
+    /// sans journal USN, pour qu'ils apparaissent sans attendre la prochaine analyse. Les volumes NTFS
+    /// suivis par le journal sont ignorés : le journal s'en charge.
+    pub fn notify_created(&self, paths: &[std::path::PathBuf]) {
+        struct Node {
+            name: String,
+            parent: usize,
+            flags: u8,
+            size: u64,
+            mtime: i64,
+            ctime: i64,
+        }
+        fn gather(path: &Path, parent: usize, out: &mut Vec<Node>, depth: usize) {
+            if out.len() >= 200_000 {
+                return;
+            }
+            let Ok(md) = std::fs::symlink_metadata(path) else { return };
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let mut flags = walk::attr_flags(&md, &name);
+            let is_dir = md.is_dir();
+            if is_dir {
+                flags |= crate::index::flag::DIR;
+            }
+            let mtime = walk::unix_secs(md.modified());
+            let ctime = md.created().map(|t| walk::unix_secs(Ok(t))).unwrap_or(mtime);
+            out.push(Node { name, parent, flags, size: if is_dir { 0 } else { md.len() }, mtime, ctime });
+            let me = out.len() - 1;
+            if is_dir && depth < 64 {
+                if let Ok(rd) = std::fs::read_dir(path) {
+                    for e in rd.flatten() {
+                        gather(&e.path(), me, out, depth + 1);
+                    }
+                }
+            }
+        }
+        let mut added = 0u64;
+        for p in paths {
+            let Some(parent) = p.parent() else { continue };
+            let target = {
+                let idx = self.index.read();
+                idx.resolve_path(&parent.to_string_lossy())
+                    .filter(|r| idx.volume(r.vol()).is_some_and(|v| v.info().kind == VolumeKind::Scan))
+            };
+            let Some(target) = target else { continue };
+            // Lecture du disque hors verrou, insertion ensuite.
+            let mut nodes = Vec::new();
+            gather(p, usize::MAX, &mut nodes, 0);
+            let ex = self.exclusions();
+            let mut idx = self.index.write();
+            let Some(v) = idx.volume_mut(target.vol()) else { continue };
+            let mut map = Vec::with_capacity(nodes.len());
+            for n in &nodes {
+                let parent = if n.parent == usize::MAX { target.idx() } else { map[n.parent] };
+                let mut flags = n.flags;
+                let i = v.push(parent, &n.name, flags, n.size, n.mtime, n.ctime, 0);
+                if !ex.is_empty() && ex.matches(&v.path(i)) {
+                    flags |= crate::index::flag::EXCLUDED;
+                    v.set_flags(i, flags);
+                }
+                map.push(i);
+            }
+            added += nodes.len() as u64;
+            idx.bump();
+        }
+        if added > 0 {
+            self.changed(added);
+        }
+    }
+
     /// Supprime l'index enregistré et relance l'indexation de tous les volumes.
     pub fn rebuild(self: &Arc<Self>, settings: &Settings) {
         self.stop_workers();

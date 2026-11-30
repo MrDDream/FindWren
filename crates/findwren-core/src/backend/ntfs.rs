@@ -636,10 +636,6 @@ mod tests {
         assert!(links.contains(&cmd));
         assert!(links.iter().all(|&l| v.size(l) == v.size(cmd)));
 
-        // Chemin retrouvé à partir du numéro MFT (rattachement des dossiers inconnus).
-        let sys32_path = vol.path_of_id(v.frn(sys32)).expect("chemin de System32");
-        assert!(sys32_path.eq_ignore_ascii_case(r"Windows\System32"), "{sys32_path}");
-
         // Le journal voit la création d'un fichier.
         let j = vol.journal().unwrap();
         let dir = std::env::temp_dir();
@@ -650,8 +646,14 @@ mod tests {
         let mut seen = false;
         for _ in 0..20 {
             let (next, recs) = vol.read_journal(j.id, start, &mut buf).unwrap();
-            if recs.iter().any(|r| r.name == name && r.reason & reason::FILE_CREATE != 0) {
+            if let Some(r) = recs.iter().find(|r| r.name == name && r.reason & reason::FILE_CREATE != 0) {
                 seen = true;
+                // Le dossier parent se retrouve à partir de son numéro MFT complet
+                // (rattachement des créations dont le dossier est inconnu de l'index).
+                let got = vol.path_of_id(r.parent_raw).expect("chemin du dossier temporaire");
+                let want = std::fs::canonicalize(&dir).unwrap().to_string_lossy().into_owned();
+                let want = want.trim_start_matches(r"\\?\").split_once('\\').map_or("", |(_, r)| r).to_owned();
+                assert!(got.eq_ignore_ascii_case(&want), "{got} ≠ {want}");
                 break;
             }
             start = next;
