@@ -1,8 +1,11 @@
 <script lang="ts">
   // Barre latérale : nouvelle recherche, recherches enregistrées, emplacements, état de l'index.
+  import { ask } from '@tauri-apps/plugin-dialog';
+  import type { SavedSearch, Settings } from '../api';
   import { store } from '../app.svelte';
   import { fmtNum, fmtSize } from '../format';
   import Icon from './Icon.svelte';
+  import Modal from './Modal.svelte';
 
   const saved = $derived(store.settings?.saved ?? []);
   const status = $derived(store.status);
@@ -13,6 +16,51 @@
     else if (s.view === 'dupes') store.open('dupes', { savedId: s.id });
     else store.open('search', { savedId: s.id, query: s.query });
   }
+
+  // ---------- Gestion des recherches enregistrées ----------
+  let smenu = $state<{ s: SavedSearch; x: number; y: number } | null>(null);
+  let editing = $state<{ s: SavedSearch; field: 'label' | 'query' } | null>(null);
+
+  function editSaved(f: (list: SavedSearch[]) => void) {
+    if (!store.settings) return;
+    const next = $state.snapshot(store.settings) as Settings;
+    f(next.saved);
+    store.saveSettings(next);
+  }
+
+  function moveSaved(id: string, d: -1 | 1) {
+    editSaved((l) => {
+      const i = l.findIndex((x) => x.id === id);
+      const j = i + d;
+      if (i < 0 || j < 0 || j >= l.length) return;
+      [l[i], l[j]] = [l[j], l[i]];
+    });
+  }
+
+  async function removeSaved(s: SavedSearch) {
+    const ok = await ask(`Supprimer la recherche enregistrée « ${s.label} » ?`, {
+      title: 'FindWren',
+      kind: 'warning',
+      okLabel: 'Supprimer',
+      cancelLabel: 'Annuler',
+    });
+    if (ok) editSaved((l) => l.splice(l.findIndex((x) => x.id === s.id), 1));
+  }
+
+  $effect(() => {
+    if (!smenu) return;
+    const close = (e: Event) => {
+      if (e instanceof KeyboardEvent && e.key !== 'Escape') return;
+      if (e instanceof MouseEvent && (e.target as HTMLElement).closest('.smenu')) return;
+      smenu = null;
+    };
+    setTimeout(() => document.addEventListener('mousedown', close));
+    document.addEventListener('keydown', close);
+    return () => {
+      document.removeEventListener('mousedown', close);
+      document.removeEventListener('keydown', close);
+    };
+  });
 
   function isCurrent(s: { id: string; view: string }) {
     const t = store.active;
@@ -58,10 +106,30 @@
   <div class="group">
     <h2 class="section-title">Recherches enregistrées</h2>
     {#each saved as s (s.id)}
-      <button type="button" class="item" class:on={isCurrent(s)} onclick={() => openSaved(s)}>
-        <Icon name="star" size={16} />
-        <span class="ellipsis">{s.label}</span>
-      </button>
+      <div class="saved-row">
+        <button
+          type="button"
+          class="item"
+          class:on={isCurrent(s)}
+          onclick={() => openSaved(s)}
+          oncontextmenu={(e) => {
+            e.preventDefault();
+            smenu = { s, x: e.clientX, y: e.clientY };
+          }}
+        >
+          <Icon name="star" size={16} />
+          <span class="ellipsis">{s.label}</span>
+        </button>
+        <button
+          type="button"
+          class="more"
+          aria-label="Gérer « {s.label} »"
+          onclick={(e) => {
+            const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+            smenu = { s, x: r.left, y: r.bottom + 4 };
+          }}><Icon name="more" size={14} /></button
+        >
+      </div>
     {/each}
   </div>
 
@@ -100,7 +168,86 @@
   </button>
 </nav>
 
+{#if smenu}
+  {@const s = smenu.s}
+  {@const i = saved.findIndex((x) => x.id === s.id)}
+  <div class="menu smenu" role="menu" style="left: {Math.min(smenu.x, innerWidth - 230)}px; top: {Math.min(smenu.y, innerHeight - 220)}px">
+    <button type="button" class="menu-item" role="menuitem" onclick={() => ((editing = { s, field: 'label' }), (smenu = null))}>
+      <Icon name="pencil" size={15} />Renommer…
+    </button>
+    {#if s.view !== 'dupes'}
+      <button type="button" class="menu-item" role="menuitem" onclick={() => ((editing = { s, field: 'query' }), (smenu = null))}>
+        <Icon name="search" size={15} />Modifier la requête…
+      </button>
+    {/if}
+    <button type="button" class="menu-item" role="menuitem" disabled={i <= 0} onclick={() => (moveSaved(s.id, -1), (smenu = null))}>
+      <Icon name="chevron-up" size={15} />Monter
+    </button>
+    <button type="button" class="menu-item" role="menuitem" disabled={i >= saved.length - 1} onclick={() => (moveSaved(s.id, 1), (smenu = null))}>
+      <Icon name="chevron-down" size={15} />Descendre
+    </button>
+    <div class="menu-sep"></div>
+    <button type="button" class="menu-item danger" role="menuitem" onclick={() => ((smenu = null), removeSaved(s))}>
+      <Icon name="trash" size={15} />Supprimer
+    </button>
+  </div>
+{/if}
+{#if editing}
+  {@const e = editing}
+  <Modal
+    title={e.field === 'label' ? 'Nom de la recherche enregistrée' : 'Requête de la recherche enregistrée'}
+    value={e.field === 'label' ? e.s.label : e.s.query}
+    confirm="Enregistrer"
+    onclose={() => (editing = null)}
+    onsubmit={(v) => {
+      editing = null;
+      const val = v.trim();
+      if (e.field === 'label' && !val) return;
+      editSaved((l) => {
+        const x = l.find((y) => y.id === e.s.id);
+        if (x) x[e.field] = val;
+      });
+    }}
+  />
+{/if}
+
 <style>
+  .saved-row {
+    position: relative;
+    display: flex;
+  }
+  .saved-row .item {
+    flex: 1;
+    min-width: 0;
+  }
+  .more {
+    position: absolute;
+    right: 4px;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 26px;
+    height: 26px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text-3);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+  }
+  .saved-row:hover .more,
+  .more:focus-visible {
+    display: flex;
+  }
+  .more:hover {
+    background: var(--hover);
+  }
+  .smenu {
+    position: fixed;
+    z-index: 80;
+    width: 220px;
+  }
   .side {
     flex: 0 0 260px;
     min-width: 0;

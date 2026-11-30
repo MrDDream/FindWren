@@ -231,6 +231,8 @@ pub struct Settings {
     pub saved: Vec<SavedSearch>,
     /// Onglets ouverts (état opaque géré par l'interface).
     pub tabs: serde_json::Value,
+    /// Préférences d'affichage propres à l'interface (colonnes…), opaques pour le moteur.
+    pub ui: serde_json::Value,
     pub recent_queries: Vec<RecentQuery>,
     pub recent_files: Vec<RecentFile>,
 }
@@ -252,6 +254,7 @@ impl Default for Settings {
             appearance: Appearance::default(),
             saved: default_saved(),
             tabs: serde_json::Value::Null,
+            ui: serde_json::Value::Null,
             recent_queries: Vec::new(),
             recent_files: Vec::new(),
         }

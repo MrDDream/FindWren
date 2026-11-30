@@ -57,6 +57,10 @@
     { code: '"rapport final"', text: 'Expression exacte' },
     { code: '*.iso  !brouillon', text: 'Jokers et exclusion' },
     { code: 'contenu:"budget"', text: 'Dans le texte des documents' },
+    { code: 'facture | devis', text: 'L\'un ou l\'autre (groupes : <a b> | c)' },
+    { code: 'regex:^IMG_\\d+', text: 'Expression régulière (ou /motif/)' },
+    { code: 'casse:Rapport  mot:test', text: 'Respecter les majuscules, mot entier' },
+    { code: 'attrib:H', text: 'Attributs : H caché, S système, D dossier' },
   ];
 
   $effect(() => {

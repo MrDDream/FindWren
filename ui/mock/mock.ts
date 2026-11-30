@@ -251,6 +251,8 @@ mockIPC(
         return [];
       case 'service_state':
         return { mode: 'service', connected: true, installed: true };
+      case 'export_results':
+        return (results.get(a.tab as string) ?? []).length;
       case 'copy_files':
       case 'show_properties':
       case 'shell_menu':

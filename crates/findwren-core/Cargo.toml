@@ -19,6 +19,7 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 memchr = "2.7"
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode"] }
 globset = "0.4"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }

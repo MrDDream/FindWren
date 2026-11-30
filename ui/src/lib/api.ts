@@ -4,7 +4,7 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 
 export type Category = 'other' | 'doc' | 'img' | 'audio' | 'video' | 'code' | 'arc' | 'app' | 'dir';
 export type BigCategory = 'arc' | 'vm' | 'sys' | 'game' | 'video' | 'iso' | 'other';
-export type SortKey = 'name' | 'path' | 'size' | 'mtime' | 'ctime' | 'ext' | 'relevance';
+export type SortKey = 'name' | 'path' | 'size' | 'mtime' | 'ctime' | 'ext' | 'type' | 'attrib' | 'relevance';
 
 export interface Filters {
   types: Category[];
@@ -118,6 +118,8 @@ export interface Settings {
   appearance: { theme: 'light' | 'dark' | 'system'; accent: number; density: 'comfy' | 'compact' };
   saved: SavedSearch[];
   tabs: unknown;
+  /** Préférences d'affichage de l'interface (colonnes…). */
+  ui: { columns?: unknown } | null;
   recent_queries: { query: string; at: number }[];
   recent_files: { path: string; at: number }[];
 }
@@ -212,6 +214,8 @@ export const api = {
   imageInfo: (path: string) => invoke<{ width: number; height: number } | null>('image_info', { path }),
   rebuildIndex: () => invoke<void>('rebuild_index'),
   exportCsv: (tab: string, dest: string) => invoke<number>('export_csv', { tab, dest }),
+  /** Exporte un onglet (ou les chemins donnés) en CSV, TXT ou EFU selon l'extension de `dest`. */
+  exportResults: (tab: string, paths: string[] | null, dest: string) => invoke<number>('export_results', { tab, paths, dest }),
   dupesStart: (mode: 'hash' | 'name') => invoke<void>('dupes_start', { mode }),
   dupesCancel: () => invoke<void>('dupes_cancel'),
   dupesState: () => invoke<DupesSnapshot>('dupes_state'),

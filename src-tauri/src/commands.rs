@@ -426,42 +426,110 @@ pub fn rebuild_index(state: St<'_>) -> Result<(), String> {
     Ok(())
 }
 
-/// Exporte les résultats d'un onglet en CSV (séparateur « ; » pour Excel en français).
-#[tauri::command]
-pub async fn export_csv(state: St<'_>, tab: String, dest: String) -> Result<usize, String> {
-    let st = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let mut w = std::io::BufWriter::new(std::fs::File::create(&dest).map_err(|e| e.to_string())?);
-        let esc = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
-        w.write_all("\u{feff}Nom;Dossier;Taille (octets);Modifié\r\n".as_bytes()).map_err(|e| e.to_string())?;
-        // Par lots : jamais plus de 10 000 lignes en mémoire, verrou de l'index tenu brièvement.
-        let mut written = 0usize;
-        loop {
-            let rows = st.rows(&tab, written, 10_000)?;
-            if rows.is_empty() {
-                break;
-            }
-            written += rows.len();
-            for r in &rows {
+/// Format d'export, d'après l'extension du fichier choisi.
+#[derive(Clone, Copy, PartialEq)]
+enum ExportFormat {
+    /// CSV pour Excel en français (séparateur « ; », BOM UTF-8).
+    Csv,
+    /// Un chemin par ligne.
+    Txt,
+    /// Liste de fichiers d'Everything (`.efu`).
+    Efu,
+}
+
+fn write_rows(w: &mut impl Write, fmt: ExportFormat, rows: &[Row]) -> std::io::Result<()> {
+    let q = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+    // FILETIME : centaines de nanosecondes depuis 1601.
+    let ft = |t: i64| (t + 11_644_473_600).max(0) as u64 * 10_000_000;
+    for r in rows {
+        match fmt {
+            ExportFormat::Csv => {
                 let date = chrono::DateTime::from_timestamp(r.mtime, 0)
-                    .map(|d| d.format("%Y-%m-%d %H:%M:%S").to_string())
+                    .map(|d| d.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M:%S").to_string())
                     .unwrap_or_default();
                 write!(
                     w,
                     "{};{};{};{}\r\n",
-                    esc(&r.name),
-                    esc(&r.dir),
+                    q(&r.name),
+                    q(&r.dir),
                     if r.is_dir { String::new() } else { r.size.to_string() },
                     date
-                )
-                .map_err(|e| e.to_string())?;
+                )?;
+            }
+            ExportFormat::Txt => write!(w, "{}\r\n", r.path)?,
+            ExportFormat::Efu => {
+                let attrs =
+                    (if r.is_dir { 16 } else { 0 }) | (if r.hidden { 2 } else { 0 }) | (if r.system { 4 } else { 0 });
+                write!(
+                    w,
+                    "{},{},{},{},{}\r\n",
+                    q(&r.path),
+                    if r.is_dir { String::new() } else { r.size.to_string() },
+                    ft(r.mtime),
+                    ft(r.ctime),
+                    attrs
+                )?;
             }
         }
-        w.flush().map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Exporte les résultats d'un onglet, ou les éléments donnés, par lots de 10 000 lignes
+/// (jamais tout en mémoire). Le format suit l'extension : `.csv`, `.txt` ou `.efu`.
+#[tauri::command]
+pub async fn export_results(
+    state: St<'_>,
+    tab: String,
+    paths: Option<Vec<String>>,
+    dest: String,
+) -> Result<usize, String> {
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let ext = Path::new(&dest).extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+        let fmt = match ext.as_str() {
+            "txt" => ExportFormat::Txt,
+            "efu" => ExportFormat::Efu,
+            _ => ExportFormat::Csv,
+        };
+        let e = |e: std::io::Error| e.to_string();
+        let mut w = std::io::BufWriter::new(std::fs::File::create(&dest).map_err(e)?);
+        match fmt {
+            ExportFormat::Csv => {
+                w.write_all("\u{feff}Nom;Dossier;Taille (octets);Modifié\r\n".as_bytes()).map_err(e)?
+            }
+            ExportFormat::Efu => w.write_all(b"Filename,Size,Date Modified,Date Created,Attributes\r\n").map_err(e)?,
+            ExportFormat::Txt => {}
+        }
+        let mut written = 0usize;
+        match paths {
+            Some(list) => {
+                for chunk in list.chunks(10_000) {
+                    let rows = st.resolve(chunk.to_vec())?;
+                    write_rows(&mut w, fmt, &rows).map_err(e)?;
+                    written += rows.len();
+                }
+            }
+            None => loop {
+                let rows = st.rows(&tab, written, 10_000)?;
+                if rows.is_empty() {
+                    break;
+                }
+                write_rows(&mut w, fmt, &rows).map_err(e)?;
+                written += rows.len();
+            },
+        }
+        w.flush().map_err(e)?;
         Ok(written)
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// Exporte les résultats d'un onglet en CSV (export de l'index depuis les paramètres).
+#[tauri::command]
+pub async fn export_csv(state: St<'_>, tab: String, dest: String) -> Result<usize, String> {
+    export_results(state, tab, None, dest).await
 }
 
 #[tauri::command]

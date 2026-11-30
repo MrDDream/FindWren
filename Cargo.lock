@@ -1624,6 +1624,7 @@ dependencies = [
  "pdf-extract",
  "quick-xml 0.37.5",
  "rayon",
+ "regex",
  "serde",
  "serde_json",
  "tantivy",

@@ -32,6 +32,10 @@ et les partages réseau sont analysés à intervalle régulier.
 | `chemin:Captures` | un dossier parent contient ce texte |
 | `type:doc`, `type:media`, `dossier:`, `fichier:` | familles de fichiers |
 | `contenu:"budget prévisionnel"` | dans le texte des documents |
+| `facture \| devis`, `<vacances ext:jpg> \| ext:mkv` | OU (prioritaire sur le ET), groupes entre chevrons |
+| `regex:^IMG_\d+`, `/\.tmp$/` | expression régulière sur le nom (sur le chemin si elle contient `\\`) |
+| `casse:Rapport`, `mot:test` | respecter les majuscules, mot entier (seuls : s'appliquent aux mots suivants) |
+| `attrib:H`, `attrib:!S` | attributs : H caché, S système, D dossier |
 
 ## Architecture
 

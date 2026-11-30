@@ -23,6 +23,10 @@ pub enum SortKey {
     Mtime,
     Ctime,
     Ext,
+    /// Famille de fichiers (documents, images…), puis extension.
+    Type,
+    /// Attributs (dossier, caché, système).
+    Attrib,
     /// Les noms commençant par la requête d'abord, puis les plus récents.
     Relevance,
 }
@@ -71,13 +75,88 @@ pub struct Compiled {
     pub highlight: Option<String>,
     /// Premier mot positif, pour le tri par pertinence.
     first_needle: Option<Vec<u8>>,
+    /// Groupes « OU » : au moins une alternative de chaque groupe doit correspondre.
+    any_of: Vec<Vec<Compiled>>,
+    attr_on: u8,
+    attr_off: u8,
+    /// Alternative d'un groupe « OU » : le filtre de type s'y applique entrée par entrée.
+    nested: bool,
+    /// Expression régulière invalide (signalée à l'interface).
+    pub error: Option<String>,
 }
 
 struct CTerm {
     kind: TermKind,
     negate: bool,
+    /// Motif en minuscules, ou tel que saisi si la casse compte.
     pat: Vec<u8>,
     finder: memmem::Finder<'static>,
+    case: bool,
+    word: bool,
+    regex: Option<regex::bytes::Regex>,
+}
+
+/// Le caractère qui précède / suit une occurrence est-il une lettre ou un chiffre ?
+fn word_bounded(hay: &[u8], start: usize, end: usize) -> bool {
+    let before = std::str::from_utf8(&hay[..start]).ok().and_then(|s| s.chars().next_back());
+    let after = std::str::from_utf8(&hay[end..]).ok().and_then(|s| s.chars().next());
+    !before.is_some_and(|c| c.is_alphanumeric()) && !after.is_some_and(|c| c.is_alphanumeric())
+}
+
+impl CTerm {
+    fn of(t: &crate::query::Term, error: &mut Option<String>) -> CTerm {
+        let pat = if t.case { t.orig.as_bytes().to_vec() } else { t.needle.as_bytes().to_vec() };
+        let regex = match t.kind {
+            TermKind::Regex | TermKind::PathRegex => {
+                match regex::bytes::RegexBuilder::new(&t.needle).case_insensitive(!t.case).size_limit(1 << 22).build() {
+                    Ok(r) => Some(r),
+                    Err(e) => {
+                        *error = Some(format!("Expression régulière invalide « {} » : {e}", t.needle));
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
+        CTerm {
+            kind: t.kind.clone(),
+            negate: t.negate,
+            finder: memmem::Finder::new(&pat).into_owned(),
+            pat,
+            case: t.case,
+            word: t.word,
+            regex,
+        }
+    }
+
+    /// Recherche du motif dans un texte (mot entier si demandé).
+    fn find_in(&self, hay: &[u8]) -> bool {
+        if !self.word {
+            return self.finder.find(hay).is_some();
+        }
+        self.finder.find_iter(hay).any(|start| word_bounded(hay, start, start + self.pat.len()))
+    }
+
+    fn hit(&self, v: &VolumeIndex, i: u32) -> bool {
+        let name = if self.case { v.name(i).as_bytes() } else { v.lower_name(i) };
+        match self.kind {
+            TermKind::Substring => self.find_in(name),
+            TermKind::Glob => {
+                if self.case {
+                    glob_match(&self.pat, name)
+                } else {
+                    glob_match(&self.pat, v.lower_name(i))
+                }
+            }
+            TermKind::PathSubstring => with_path(v, i, b'\\', |p| self.finder.find(p).is_some()),
+            TermKind::PathGlob => with_path(v, i, b'\\', |p| glob_match(&self.pat, p)),
+            TermKind::Regex => self.regex.as_ref().is_some_and(|r| r.is_match(v.name(i).as_bytes())),
+            TermKind::PathRegex => self.regex.as_ref().is_some_and(|r| {
+                // Chemin en minuscules : l'expression est insensible à la casse sauf `casse:`.
+                with_path(v, i, b'\\', |p| r.is_match(p))
+            }),
+        }
+    }
 }
 
 impl Compiled {
@@ -87,17 +166,23 @@ impl Compiled {
         } else {
             Some(q.within.iter().filter_map(|p| index.resolve_path(p)).collect())
         };
+        let mut error = None;
+        let terms = q.terms.iter().map(|t| CTerm::of(t, &mut error)).collect();
+        let any_of: Vec<Vec<Compiled>> = q
+            .any_of
+            .iter()
+            .map(|g| g.iter().map(|sub| Compiled { nested: true, ..Compiled::new(sub, index) }).collect())
+            .collect();
+        if error.is_none() {
+            error = any_of.iter().flatten().find_map(|c| c.error.clone());
+        }
         Compiled {
-            terms: q
-                .terms
-                .iter()
-                .map(|t| CTerm {
-                    kind: t.kind.clone(),
-                    negate: t.negate,
-                    pat: t.needle.as_bytes().to_vec(),
-                    finder: memmem::Finder::new(t.needle.as_bytes()).into_owned(),
-                })
-                .collect(),
+            terms,
+            any_of,
+            attr_on: q.attr_on,
+            attr_off: q.attr_off,
+            nested: false,
+            error,
             exts: q.exts.iter().map(|e| e.as_bytes().to_vec()).collect(),
             size: q.size,
             mtime: q.mtime,
@@ -185,13 +270,17 @@ fn in_range<T: PartialOrd>(r: &Option<Range<T>>, x: T) -> bool {
 }
 
 impl Compiled {
-    fn matches(&self, ctx: &VolCtx, i: u32) -> bool {
-        let v = ctx.v;
-        let f = v.flags(i);
-        if f & flag::DELETED != 0 || i == 0 {
+    /// Drapeaux à ne pas écarter d'office : `attrib:H` demande justement les fichiers cachés.
+    fn wanted_flags(&self) -> u8 {
+        self.attr_on | self.any_of.iter().flatten().fold(0, |f, c| f | c.wanted_flags())
+    }
+
+    /// Critères qui ne portent que sur l'entrée elle-même (utilisés aussi par les alternatives « OU »).
+    fn matches_entry(&self, v: &VolumeIndex, i: u32, f: u8) -> bool {
+        let is_dir = f & flag::DIR != 0;
+        if f & self.attr_on != self.attr_on || f & self.attr_off != 0 {
             return false;
         }
-        let is_dir = f & flag::DIR != 0;
         match self.kind {
             Kind::Files if is_dir => return false,
             Kind::Dirs if !is_dir => return false,
@@ -214,15 +303,28 @@ impl Compiled {
             }
         }
         for t in &self.terms {
-            let hit = match t.kind {
-                TermKind::Substring => t.finder.find(name).is_some(),
-                TermKind::Glob => glob_match(&t.pat, name),
-                TermKind::PathSubstring => with_path(v, i, b'\\', |p| t.finder.find(p).is_some()),
-                TermKind::PathGlob => with_path(v, i, b'\\', |p| glob_match(&t.pat, p)),
-            };
-            if hit == t.negate {
+            if t.hit(v, i) == t.negate {
                 return false;
             }
+        }
+        if !self.cats.is_empty() && self.nested {
+            let c = v.category(i);
+            if !self.cats.contains(&c) {
+                return false;
+            }
+        }
+        self.any_of.iter().all(|g| g.iter().any(|alt| alt.matches_entry(v, i, f)))
+    }
+
+    fn matches(&self, ctx: &VolCtx, i: u32) -> bool {
+        let v = ctx.v;
+        let f = v.flags(i);
+        if f & flag::DELETED != 0 || i == 0 {
+            return false;
+        }
+        let is_dir = f & flag::DIR != 0;
+        if !self.matches_entry(v, i, f) {
+            return false;
         }
         if let Some(targets) = &ctx.targets {
             let mut ok = false;
@@ -296,10 +398,11 @@ pub fn search(index: &Index, c: &Compiled, opts: &SearchOptions, cancel: &Atomic
             v,
             targets,
             blocked: Memo::new(v.slots()),
+            // `attrib:H` / `attrib:S` : les éléments cachés ou système sont justement demandés.
             blocked_mask: if opts.include_hidden {
                 flag::EXCLUDED
             } else {
-                flag::EXCLUDED | flag::HIDDEN | flag::SYSTEM
+                (flag::EXCLUDED | flag::HIDDEN | flag::SYSTEM) & !c.wanted_flags()
             },
             path_memos: c.path_contains.iter().map(|_| Memo::new(v.slots())).collect(),
         };
@@ -389,6 +492,11 @@ pub fn sort_refs(index: &Index, refs: &mut [EntryRef], key: SortKey, desc: bool,
         SortKey::Ext => by_keys(refs, &|_, v, i| {
             prefix8(extension_of(std::str::from_utf8(v.lower_name(i)).unwrap_or("")).as_bytes())
         }),
+        SortKey::Type => by_keys(refs, &|_, v, i| {
+            let ext = prefix8(extension_of(std::str::from_utf8(v.lower_name(i)).unwrap_or("")).as_bytes());
+            ((v.category(i) as u64) << 56) | (ext >> 8)
+        }),
+        SortKey::Attrib => by_keys(refs, &|_, v, i| (v.flags(i) & (flag::DIR | flag::HIDDEN | flag::SYSTEM)) as u64),
         SortKey::Path => {
             // Les résultats partagent peu de dossiers : on classe une fois chaque dossier parent
             // distinct, puis on trie les résultats par (rang du dossier, nom), sans chaîne par résultat.
@@ -652,5 +760,25 @@ mod tests {
             names(&idx, r"n98\n99\prof", SearchOptions { include_hidden: true, ..Default::default() }),
             vec!["profond.txt"]
         );
+    }
+
+    #[test]
+    fn advanced_syntax() {
+        let idx = sample();
+        let d = SearchOptions::default;
+        assert_eq!(names(&idx, "facture | film", d()), vec!["facture.pdf", "film.mkv"]);
+        assert_eq!(names(&idx, "<rapport ext:pdf> | ext:mkv", d()), vec!["film.mkv", "rapport_annuel_2026.pdf"]);
+        assert_eq!(names(&idx, r"regex:^rapport_\w+_\d{4}", d()), vec!["rapport_annuel_2026.pdf"]);
+        assert_eq!(names(&idx, "/^ECRAN/", d()), vec!["ecran.jpg"]);
+        assert_eq!(names(&idx, "casse:Rapport", d()), vec!["Rapport mensuel.docx"]);
+        assert_eq!(
+            names(&idx, "mot:rapport", d()),
+            vec!["capture_rapport.png", "Rapport mensuel.docx", "rapport_annuel_2026.pdf"]
+        );
+        // `attrib:H` demande justement les éléments cachés, même sans l'option « fichiers cachés ».
+        assert_eq!(names(&idx, "attrib:H", d()), vec!["AppData"]);
+        assert!(!names(&idx, "attrib:!D rapport", d()).contains(&"rapports".to_string()));
+        let c = Compiled::new(&parse("regex:(", Now(0)), &idx);
+        assert!(c.error.is_some());
     }
 }

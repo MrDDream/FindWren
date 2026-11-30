@@ -267,6 +267,9 @@ impl Host {
 
         let idx = self.engine.index.read();
         let mut c = Compiled::new(&q, &idx);
+        if let Some(e) = c.error.take() {
+            return SearchResponse { error: Some(e), ..Default::default() };
+        }
         if let Some(p) = content_paths {
             c = c.with_content_paths(p);
         }

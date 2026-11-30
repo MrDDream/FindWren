@@ -14,7 +14,12 @@
 //! - `chemin:Captures` : un des dossiers parents contient ce texte ;
 //! - `type:doc|img|audio|video|media|code|arc|app|dir` : familles de fichiers ;
 //! - `dossier:` / `fichier:` : seulement les dossiers / seulement les fichiers ;
-//! - `contenu:"texte"` : recherche dans le texte des documents (si l'option est activée).
+//! - `contenu:"texte"` : recherche dans le texte des documents (si l'option est activée) ;
+//! - `a | b`, `<a b> | c` : OU (prioritaire sur le ET implicite), groupes entre chevrons ;
+//! - `regex:motif` ou `/motif/` : expression régulière sur le nom (sur le chemin si elle contient `\\`) ;
+//! - `casse:Rapport` : respecte les majuscules ; `casse:` seul s'applique aux mots suivants ;
+//! - `mot:rapport` : mot entier ; `mot:` seul s'applique aux mots suivants ;
+//! - `attrib:H` (caché), `attrib:S` (système), `attrib:D` (dossier), `attrib:!H` (non caché).
 
 use chrono::{Datelike, Local, NaiveDate, TimeZone};
 use serde::{Deserialize, Serialize};
@@ -32,14 +37,30 @@ pub enum TermKind {
     PathSubstring,
     /// Motif à jokers appliqué au chemin complet.
     PathGlob,
+    /// Expression régulière sur le nom.
+    Regex,
+    /// Expression régulière sur le chemin complet.
+    PathRegex,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Term {
-    /// Texte recherché, en minuscules.
+    /// Texte recherché, en minuscules (motif tel quel pour une expression régulière).
     pub needle: String,
+    /// Texte tel que saisi (recherche respectant les majuscules).
+    pub orig: String,
     pub kind: TermKind,
     pub negate: bool,
+    /// Respecter les majuscules.
+    pub case: bool,
+    /// Mot entier seulement.
+    pub word: bool,
+}
+
+impl Term {
+    pub fn new(needle: &str, kind: TermKind) -> Term {
+        Term { needle: needle.to_owned(), orig: needle.to_owned(), kind, negate: false, case: false, word: false }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -71,6 +92,12 @@ pub struct Query {
     pub cats: Vec<Category>,
     pub kind: Kind,
     pub content: Option<String>,
+    /// Groupes « OU » : chaque groupe est satisfait si l'une de ses alternatives l'est.
+    /// Les alternatives ne portent que sur l'entrée elle-même (mots, extension, taille, dates, type…).
+    pub any_of: Vec<Vec<Query>>,
+    /// Attributs exigés (`attrib:H`) et interdits (`attrib:!H`), en drapeaux d'index.
+    pub attr_on: u8,
+    pub attr_off: u8,
 }
 
 impl Query {
@@ -85,6 +112,9 @@ impl Query {
             && self.cats.is_empty()
             && self.kind == Kind::Any
             && self.content.is_none()
+            && self.any_of.is_empty()
+            && self.attr_on == 0
+            && self.attr_off == 0
     }
 
     /// Premier mot positif portant sur le nom, utilisé pour le surlignage.
@@ -316,31 +346,65 @@ fn has_sep(s: &str) -> bool {
     s.contains('\\') || s.contains('/')
 }
 
-fn term_of(text: &str, negate: bool, quoted: bool) -> Option<Term> {
+/// Modificateurs en cours (`casse:` ou `mot:` seuls s'appliquent aux mots suivants).
+#[derive(Debug, Clone, Copy, Default)]
+struct Mods {
+    case: bool,
+    word: bool,
+}
+
+fn term_of(text: &str, negate: bool, quoted: bool, mods: Mods) -> Option<Term> {
     if text.is_empty() {
         return None;
     }
     let needle = to_lower_same_len(text);
     let glob = !quoted && (needle.contains('*') || needle.contains('?'));
     let path = has_sep(&needle);
-    let needle = if path { needle.replace('/', "\\") } else { needle };
+    let fix = |s: String| if path { s.replace('/', "\\") } else { s };
     let kind = match (glob, path) {
         (false, false) => TermKind::Substring,
         (true, false) => TermKind::Glob,
         (false, true) => TermKind::PathSubstring,
         (true, true) => TermKind::PathGlob,
     };
-    Some(Term { needle, kind, negate })
+    Some(Term { needle: fix(needle), orig: fix(text.to_owned()), kind, negate, case: mods.case, word: mods.word })
 }
 
-/// Analyse une requête saisie par l'utilisateur.
-pub fn parse(input: &str, now: Now) -> Query {
-    let mut q = Query::default();
-    for (tok, quoted) in tokenize(input) {
+fn regex_term(pat: &str, negate: bool, mods: Mods) -> Option<Term> {
+    if pat.is_empty() {
+        return None;
+    }
+    // Un séparateur échappé (`\\`) ou `/` : l'expression porte sur le chemin complet.
+    let kind = if pat.contains("\\\\") || pat.contains('/') { TermKind::PathRegex } else { TermKind::Regex };
+    Some(Term { needle: pat.to_owned(), orig: pat.to_owned(), kind, negate, case: mods.case, word: false })
+}
+
+/// Lettres d'attributs → drapeaux d'index.
+fn attr_flags(letters: &str) -> u8 {
+    use crate::index::flag;
+    letters.chars().fold(0, |f, c| match c.to_ascii_uppercase() {
+        'H' => f | flag::HIDDEN,
+        'S' => f | flag::SYSTEM,
+        'D' => f | flag::DIR,
+        _ => f,
+    })
+}
+
+/// Analyse une suite de jetons (sans opérateurs) et l'ajoute à `q`.
+fn parse_tokens(tokens: &[(String, bool)], now: Now, q: &mut Query, mods: &mut Mods) {
+    for (tok, quoted) in tokens {
+        let quoted = *quoted;
         let (negate, body) = match tok.strip_prefix('!') {
             Some(rest) if !rest.is_empty() || quoted => (true, rest.to_owned()),
             _ => (false, tok.clone()),
         };
+        // Expression régulière entre barres obliques : `/^img_\d+\.jpg$/`.
+        if !quoted && body.len() > 2 && body.starts_with('/') && body.ends_with('/') {
+            if let Some(t) = regex_term(&body[1..body.len() - 1], negate, *mods) {
+                q.terms.push(t);
+            }
+            continue;
+        }
         // Mot-clé `cle:valeur` ? On ignore les lettres de lecteur (`C:\…`) et les mots inconnus.
         if let Some((k, v)) = body.split_once(':') {
             let key = fold_accents(k);
@@ -408,14 +472,159 @@ pub fn parse(input: &str, now: Now) -> Query {
                     }
                     true
                 }
+                "regex" | "re" => {
+                    if let Some(t) = regex_term(v, negate, *mods) {
+                        q.terms.push(t);
+                    }
+                    true
+                }
+                "casse" | "case" | "majuscules" => {
+                    if v.is_empty() {
+                        mods.case = true;
+                    } else if let Some(t) = term_of(v, negate, quoted, Mods { case: true, ..*mods }) {
+                        q.terms.push(t);
+                    }
+                    true
+                }
+                "mot" | "ww" | "wholeword" | "motentier" => {
+                    if v.is_empty() {
+                        mods.word = true;
+                    } else if let Some(t) = term_of(v, negate, quoted, Mods { word: true, ..*mods }) {
+                        q.terms.push(t);
+                    }
+                    true
+                }
+                "attrib" | "attr" | "attributs" | "attributes" => {
+                    match v.strip_prefix('!') {
+                        Some(x) => q.attr_off |= attr_flags(x),
+                        None if negate => q.attr_off |= attr_flags(v),
+                        None => q.attr_on |= attr_flags(v),
+                    }
+                    true
+                }
                 _ => false,
             };
             if handled {
                 continue;
             }
         }
-        if let Some(t) = term_of(&body, negate, quoted) {
+        if let Some(t) = term_of(&body, negate, quoted, *mods) {
             q.terms.push(t);
+        }
+    }
+}
+
+/// Élément d'une requête avant l'analyse des opérateurs : un jeton ou un groupe `< … >`.
+enum Item {
+    Token((String, bool)),
+    Group(Vec<(String, bool)>),
+    Or,
+}
+
+/// Repère les opérateurs `|` (aussi `OU`/`OR` en majuscules) et les groupes `< … >`.
+fn items_of(tokens: Vec<(String, bool)>) -> Vec<Item> {
+    let mut out = Vec::new();
+    let mut group: Option<Vec<(String, bool)>> = None;
+    for (tok, quoted) in tokens {
+        if !quoted && (tok == "|" || tok == "OU" || tok == "OR") {
+            if let Some(g) = group.take() {
+                out.push(Item::Group(g));
+            }
+            out.push(Item::Or);
+            continue;
+        }
+        let mut t = tok.as_str();
+        let mut opens = false;
+        let mut closes = false;
+        // Un nom de fichier ne contient jamais `<` ni `>` : en début ou fin de jeton, ce sont des
+        // chevrons de groupe (`taille:<1mo` ne commence pas par `<`).
+        if !quoted && group.is_none() && t.starts_with('<') {
+            opens = true;
+            t = &t[1..];
+        }
+        if !quoted && (group.is_some() || opens) && t.ends_with('>') {
+            closes = true;
+            t = &t[..t.len() - 1];
+        }
+        let piece = (t.to_owned(), quoted);
+        if opens {
+            group = Some(Vec::new());
+        }
+        // `a|b` collé, hors mot-clé et hors expression régulière.
+        let inline_or = !quoted && t.contains('|') && !t.contains(':') && !(t.starts_with('/') && t.ends_with('/'));
+        match (&mut group, inline_or) {
+            (Some(g), _) => {
+                if !piece.0.is_empty() || quoted {
+                    g.push(piece);
+                }
+            }
+            (None, true) => {
+                for (k, part) in t.split('|').enumerate() {
+                    if k > 0 {
+                        out.push(Item::Or);
+                    }
+                    if !part.is_empty() {
+                        out.push(Item::Token((part.to_owned(), false)));
+                    }
+                }
+            }
+            (None, false) => out.push(Item::Token(piece)),
+        }
+        if closes {
+            if let Some(g) = group.take() {
+                out.push(Item::Group(g));
+            }
+        }
+    }
+    if let Some(g) = group {
+        out.push(Item::Group(g));
+    }
+    out
+}
+
+/// Analyse une requête saisie par l'utilisateur.
+pub fn parse(input: &str, now: Now) -> Query {
+    let mut q = Query::default();
+    let mut mods = Mods::default();
+    let items = items_of(tokenize(input));
+    // Le OU lie plus fort que le ET implicite : `a b | c` = a ET (b OU c).
+    let mut k = 0;
+    while k < items.len() {
+        if matches!(items[k], Item::Or) {
+            k += 1; // opérateur isolé
+            continue;
+        }
+        let mut alts: Vec<&Item> = vec![&items[k]];
+        k += 1;
+        while k + 1 < items.len() && matches!(items[k], Item::Or) && !matches!(items[k + 1], Item::Or) {
+            alts.push(&items[k + 1]);
+            k += 2;
+        }
+        let tokens_of = |it: &Item| -> Vec<(String, bool)> {
+            match it {
+                Item::Token(t) => vec![t.clone()],
+                Item::Group(g) => g.clone(),
+                Item::Or => Vec::new(),
+            }
+        };
+        match alts.len() {
+            0 => {}
+            1 => parse_tokens(&tokens_of(alts[0]), now, &mut q, &mut mods),
+            _ => {
+                let group: Vec<Query> = alts
+                    .iter()
+                    .map(|it| {
+                        let mut sub = Query::default();
+                        let mut m = mods;
+                        parse_tokens(&tokens_of(it), now, &mut sub, &mut m);
+                        sub
+                    })
+                    .filter(|sub| !sub.is_empty())
+                    .collect();
+                if !group.is_empty() {
+                    q.any_of.push(group);
+                }
+            }
         }
     }
     q
@@ -513,7 +722,7 @@ mod tests {
     fn words_and_phrases() {
         let q = parse(r#"rapport "final v2" !brouillon"#, NOW);
         assert_eq!(q.terms.len(), 3);
-        assert_eq!(q.terms[0], Term { needle: "rapport".into(), kind: TermKind::Substring, negate: false });
+        assert_eq!(q.terms[0], Term::new("rapport", TermKind::Substring));
         assert_eq!(q.terms[1].needle, "final v2");
         assert!(q.terms[2].negate);
         assert_eq!(q.highlight_needle(), Some("rapport"));
@@ -597,5 +806,40 @@ mod tests {
         assert_eq!(q.cats, vec![Category::Doc]);
         assert!(q.size.is_some() && q.mtime.is_some());
         assert_eq!(q.within.len(), 1);
+    }
+
+    #[test]
+    fn or_groups() {
+        let q = parse("rapport ext:pdf | ext:docx", NOW);
+        assert_eq!(q.terms.len(), 1);
+        assert_eq!(q.any_of.len(), 1);
+        assert_eq!(q.any_of[0].len(), 2);
+        assert_eq!(q.any_of[0][1].exts, vec!["docx"]);
+        let q = parse("facture|devis", NOW);
+        assert_eq!(q.any_of[0].iter().map(|s| s.terms[0].needle.as_str()).collect::<Vec<_>>(), ["facture", "devis"]);
+        let q = parse("<vacances ext:jpg> OU <film ext:mkv>", NOW);
+        assert_eq!(q.any_of[0].len(), 2);
+        assert_eq!(q.any_of[0][0].terms[0].needle, "vacances");
+        assert_eq!(q.any_of[0][1].exts, vec!["mkv"]);
+        // `taille:<1mo` n'est pas un groupe.
+        let q = parse("taille:<1mo", NOW);
+        assert!(q.any_of.is_empty() && q.size.is_some());
+    }
+
+    #[test]
+    fn modifiers() {
+        let q = parse(r"casse:Rapport mot:test regex:^img_\d+ /\.tmp$/ attrib:H attrib:!S", NOW);
+        assert!(q.terms[0].case && q.terms[0].orig == "Rapport");
+        assert!(q.terms[1].word);
+        assert_eq!(q.terms[2].kind, TermKind::Regex);
+        assert_eq!(q.terms[2].needle, r"^img_\d+");
+        assert_eq!(q.terms[3].kind, TermKind::Regex);
+        assert_eq!(q.attr_on, crate::index::flag::HIDDEN);
+        assert_eq!(q.attr_off, crate::index::flag::SYSTEM);
+        let q = parse(r"regex:Users\\\\moi", NOW);
+        assert_eq!(q.terms[0].kind, TermKind::PathRegex);
+        // `casse:` seul s'applique aux mots suivants.
+        let q = parse("casse: A b", NOW);
+        assert!(q.terms.iter().all(|t| t.case));
     }
 }

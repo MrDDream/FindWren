@@ -3,7 +3,7 @@
   import { open as openDialog } from '@tauri-apps/plugin-dialog';
   import { SvelteSet } from 'svelte/reactivity';
   import { copyFiles, copyPaths, openFile, openMany, rename, reveal, shellMenu, showProperties, startDrag, trash } from '../actions';
-  import { api, type Category, type Row, type SortKey } from '../api';
+  import { api, type Category, type Row, type Settings, type SortKey } from '../api';
   import { matchKeys, store, type Tab } from '../app.svelte';
   import DetailsPane from '../components/DetailsPane.svelte';
   import Dropdown from '../components/Dropdown.svelte';
@@ -15,6 +15,8 @@
   import { TYPE_GROUPS, typeStyle } from '../filetypes';
   import { fmtDate, fmtNum, fmtSize, prettyDir, splitHighlight } from '../format';
   import { ResultSet } from '../results.svelte';
+  import { ALL_COLS, cellText, COLUMNS, DEFAULT_COLS, gridTemplate, minWidth, normalizeCols, type ColId, type ColState } from '../columns';
+  import { save as saveDialog } from '@tauri-apps/plugin-dialog';
 
   let { tab }: { tab: Tab } = $props();
 
@@ -317,15 +319,94 @@
   }
 
   // ---------- Tri ----------
-  const HEADS: { key: SortKey; label: string; right?: boolean }[] = [
-    { key: 'name', label: 'Nom' },
-    { key: 'path', label: 'Emplacement' },
-    { key: 'size', label: 'Taille', right: true },
-    { key: 'mtime', label: 'Modifié' },
-  ];
   function sortBy(k: SortKey) {
     if (tab.sort === k) store.update(tab.id, { desc: !tab.desc });
-    else store.update(tab.id, { sort: k, desc: k === 'size' || k === 'mtime' });
+    else store.update(tab.id, { sort: k, desc: k === 'size' || k === 'mtime' || k === 'ctime' });
+  }
+
+  // ---------- Colonnes ----------
+  let cols = $state<ColState[]>(normalizeCols(store.settings?.ui?.columns));
+  const template = $derived(gridTemplate(cols));
+  let colMenu = $state<{ x: number; y: number } | null>(null);
+  let dragCol = $state<ColId | null>(null);
+
+  function saveCols(next: ColState[]) {
+    cols = next;
+    const s = store.settings;
+    if (!s) return;
+    const n = $state.snapshot(s) as Settings;
+    n.ui = { ...(n.ui ?? {}), columns: $state.snapshot(next) };
+    store.saveSettings(n);
+  }
+
+  function toggleCol(id: ColId) {
+    if (id === 'name') return;
+    saveCols(cols.some((c) => c.id === id) ? cols.filter((c) => c.id !== id) : [...cols, { id, width: COLUMNS[id].width }]);
+  }
+
+  /** Redimensionnement à la souris (poignée au bord droit de l'en-tête). */
+  function startResize(e: PointerEvent, id: ColId) {
+    e.preventDefault();
+    e.stopPropagation();
+    const start = e.clientX;
+    const w0 = cols.find((c) => c.id === id)?.width ?? COLUMNS[id].width;
+    const onMove = (ev: PointerEvent) => {
+      const w = Math.max(COLUMNS[id].min, Math.round(w0 + ev.clientX - start));
+      cols = cols.map((c) => (c.id === id ? { ...c, width: w } : c));
+    };
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      saveCols(cols);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  }
+
+  function dropCol(target: ColId) {
+    if (!dragCol || dragCol === target) return;
+    const next = cols.filter((c) => c.id !== dragCol);
+    const at = next.findIndex((c) => c.id === target);
+    next.splice(at, 0, cols.find((c) => c.id === dragCol)!);
+    dragCol = null;
+    saveCols(next);
+  }
+
+  $effect(() => {
+    if (!colMenu) return;
+    const close = (e: Event) => {
+      if (e instanceof MouseEvent && (e.target as HTMLElement).closest('.colmenu')) return;
+      if (e instanceof KeyboardEvent && e.key !== 'Escape') return;
+      colMenu = null;
+    };
+    setTimeout(() => document.addEventListener('mousedown', close));
+    document.addEventListener('keydown', close);
+    return () => {
+      document.removeEventListener('mousedown', close);
+      document.removeEventListener('keydown', close);
+    };
+  });
+
+  // ---------- Export ----------
+  async function exportResults() {
+    const many = selected.size > 1;
+    const dest = await saveDialog({
+      title: many ? 'Exporter la sélection' : 'Exporter les résultats',
+      defaultPath: 'findwren-resultats.csv',
+      filters: [
+        { name: 'CSV (Excel)', extensions: ['csv'] },
+        { name: 'Liste de chemins', extensions: ['txt'] },
+        { name: 'Liste de fichiers Everything', extensions: ['efu'] },
+      ],
+    });
+    if (!dest) return;
+    try {
+      const paths = many ? (await selRows()).map((r) => r.path) : null;
+      const n = await api.exportResults(tab.id, paths, dest);
+      store.toast(`${fmtNum(n)} élément${n > 1 ? 's' : ''} exporté${n > 1 ? 's' : ''}`);
+    } catch (e) {
+      store.toast(String(e), 'error');
+    }
   }
 
   async function onContext(e: MouseEvent, i: number, r: Row | undefined) {
@@ -515,6 +596,9 @@
           <Icon name="grid" size={15} stroke={2} />
         </button>
       </div>
+      <button type="button" class="det-btn" aria-label="Exporter" title="Exporter les résultats (ou la sélection)" onclick={exportResults}>
+        <Icon name="export" />
+      </button>
       <button
         type="button"
         class="det-btn"
@@ -560,12 +644,43 @@
           </div>
         {:else if tab.view === 'list'}
           <div class="scroll" role="listbox" aria-label="Résultats" bind:this={scroller} bind:clientHeight={viewH} bind:clientWidth={viewW} onscroll={(e) => (scrollTop = e.currentTarget.scrollTop)}>
-            <div class="inner" style="min-width: 640px">
-              <div class="head">
-                {#each HEADS as h (h.key)}
-                  <button type="button" class:sorted={tab.sort === h.key} style="justify-content: {h.right ? 'flex-end' : 'flex-start'}" onclick={() => sortBy(h.key)}>
-                    {h.label}<span class="arrow">{tab.sort === h.key ? (tab.desc ? '↓' : '↑') : ''}</span>
-                  </button>
+            <div class="inner" style="min-width: {minWidth(cols)}px">
+              <!-- svelte-ignore a11y_no_static_element_interactions -->
+              <div
+                class="head"
+                style="grid-template-columns: {template}"
+                oncontextmenu={(e) => {
+                  e.preventDefault();
+                  colMenu = { x: e.clientX, y: e.clientY };
+                }}
+              >
+                {#each cols as c (c.id)}
+                  {@const d = COLUMNS[c.id]}
+                  <div
+                    class="hcell"
+                    class:dragover={dragCol && dragCol !== c.id}
+                    role="columnheader"
+                    tabindex="-1"
+                    draggable="true"
+                    ondragstart={(e) => {
+                      dragCol = c.id;
+                      e.dataTransfer?.setData('text/plain', c.id);
+                    }}
+                    ondragover={(e) => dragCol && e.preventDefault()}
+                    ondrop={(e) => {
+                      e.preventDefault();
+                      dropCol(c.id);
+                    }}
+                    ondragend={() => (dragCol = null)}
+                  >
+                    <button type="button" class:sorted={tab.sort === d.sort} style="justify-content: {d.right ? 'flex-end' : 'flex-start'}" onclick={() => sortBy(d.sort)}>
+                      {d.label}<span class="arrow">{tab.sort === d.sort ? (tab.desc ? '↓' : '↑') : ''}</span>
+                    </button>
+                    {#if c.id !== 'name'}
+                      <!-- svelte-ignore a11y_no_static_element_interactions -->
+                      <span class="grip" title="Largeur de la colonne" onpointerdown={(e) => startResize(e, c.id)}></span>
+                    {/if}
+                  </div>
                 {/each}
               </div>
               <div style="height: {rs.total * rowH}px; position: relative">
@@ -576,7 +691,7 @@
                     class="row"
                     class:on={isOn(i)}
                     class:cur={i === sel}
-                    style="top: {i * rowH}px; height: {rowH}px"
+                    style="top: {i * rowH}px; height: {rowH}px; grid-template-columns: {template}"
                     role="option"
                     tabindex="-1"
                     aria-selected={isOn(i)}
@@ -587,16 +702,23 @@
                   >
                     {#if r}
                       {@const [pre, hit, post] = splitHighlight(r.name, r.hl)}
-                      <span class="name">
-                        <FileIcon row={r} />
-                        <span class="name-txt">
-                          <span class="ellipsis n">{pre}{#if hit}<mark>{hit}</mark>{/if}{post}</span>
-                          {#if rowH > 40}<span class="t">{typeStyle(r).label}</span>{/if}
-                        </span>
-                      </span>
-                      <span class="ellipsis dir" title={r.dir}>{prettyDir(r.dir)}</span>
-                      <span class="mono size">{r.is_dir ? '—' : fmtSize(r.size)}</span>
-                      <span class="dir">{fmtDate(r.mtime)}</span>
+                      {#each cols as c (c.id)}
+                        {#if c.id === 'name'}
+                          <span class="name">
+                            <FileIcon row={r} />
+                            <span class="name-txt">
+                              <span class="ellipsis n">{pre}{#if hit}<mark>{hit}</mark>{/if}{post}</span>
+                              {#if rowH > 40 && !cols.some((x) => x.id === 'type')}<span class="t">{typeStyle(r).label}</span>{/if}
+                            </span>
+                          </span>
+                        {:else if c.id === 'path'}
+                          <span class="ellipsis dir" title={r.dir}>{cellText(r, 'path')}</span>
+                        {:else if c.id === 'size'}
+                          <span class="mono size">{cellText(r, 'size')}</span>
+                        {:else}
+                          <span class="ellipsis dir" class:mono={c.id === 'attrs' || c.id === 'ext'}>{cellText(r, c.id)}</span>
+                        {/if}
+                      {/each}
                     {:else}
                       <span class="ph"></span>
                     {/if}
@@ -664,6 +786,26 @@
   </main>
 </div>
 
+{#if colMenu}
+  <div class="menu colmenu" role="menu" style="left: {Math.min(colMenu.x, innerWidth - 230)}px; top: {Math.min(colMenu.y, innerHeight - 340)}px">
+    <p class="cm-head">Colonnes affichées</p>
+    {#each ALL_COLS as id (id)}
+      {@const on = cols.some((c) => c.id === id)}
+      <button type="button" class="menu-item" role="menuitemcheckbox" aria-checked={on} disabled={id === 'name'} onclick={() => toggleCol(id)}>
+        <span class="check" class:on>{#if on}<Icon name="check" size={11} stroke={3.4} color="#fff" />{/if}</span>{COLUMNS[id].label}
+      </button>
+    {/each}
+    <div class="menu-sep"></div>
+    <button
+      type="button"
+      class="menu-item"
+      onclick={() => {
+        saveCols(DEFAULT_COLS.map((c) => ({ ...c })));
+        colMenu = null;
+      }}>Rétablir les colonnes par défaut</button
+    >
+  </div>
+{/if}
 {#if menu}
   <FileMenu row={menu.row} rows={menu.rows} x={menu.x} y={menu.y} onclose={() => (menu = null)} onrename={(r) => (renaming = r)} ontrashed={() => selected.clear()} />
 {/if}
@@ -788,12 +930,47 @@
     overflow: auto;
     outline: none;
   }
+  .colmenu {
+    position: fixed;
+    z-index: 80;
+    width: 220px;
+  }
+  .cm-head {
+    margin: 0;
+    padding: 6px 12px 4px;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-3);
+  }
+  .hcell {
+    position: relative;
+    min-width: 0;
+    display: flex;
+  }
+  .hcell > button {
+    flex: 1;
+    min-width: 0;
+  }
+  .hcell.dragover {
+    box-shadow: inset 2px 0 0 var(--accent);
+  }
+  .grip {
+    position: absolute;
+    right: -9px;
+    top: 8px;
+    bottom: 8px;
+    width: 6px;
+    cursor: col-resize;
+    border-right: 1px solid var(--border);
+  }
+  .grip:hover {
+    border-right: 2px solid var(--accent);
+  }
   .head {
     position: sticky;
     top: 0;
     z-index: 2;
     display: grid;
-    grid-template-columns: minmax(0, 2.6fr) minmax(0, 1.8fr) 80px 136px;
     gap: 14px;
     padding: 0 16px;
     border-bottom: 1px solid var(--border);
@@ -823,7 +1000,6 @@
     left: 0;
     right: 0;
     display: grid;
-    grid-template-columns: minmax(0, 2.6fr) minmax(0, 1.8fr) 80px 136px;
     gap: 14px;
     align-items: center;
     padding: 0 16px;

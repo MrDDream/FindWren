@@ -205,6 +205,7 @@ pub fn run() {
             commands::image_info,
             commands::rebuild_index,
             commands::export_csv,
+            commands::export_results,
             commands::dupes_start,
             commands::dupes_cancel,
             commands::dupes_state,
