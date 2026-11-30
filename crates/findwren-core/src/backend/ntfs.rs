@@ -258,10 +258,10 @@ pub fn flags_of_attrs(attrs: u32) -> u8 {
 struct Raw {
     in_use: bool,
     dir: bool,
-    parent: u64,
-    name: Option<String>,
-    /// Rang de l'espace de noms : 0 meilleur (Win32), 1 POSIX, 2 DOS.
-    ns_rank: u8,
+    /// Liens du fichier : (dossier parent, nom, rang de l'espace de noms).
+    /// Un fichier peut avoir plusieurs liens physiques (ex. System32 ↔ WinSxS) ;
+    /// pour chaque parent on garde le meilleur nom (0 Win32, 1 POSIX, 2 DOS 8.3).
+    links: Vec<(u64, String, u8)>,
     size: u64,
     has_data: bool,
     fn_size: u64,
@@ -334,14 +334,19 @@ fn parse_record(rec: &[u8], raw: &mut Raw, is_base: bool) {
                         0 => 1,
                         _ => 2,
                     };
-                    if vo + 66 + n * 2 <= o + len && (raw.name.is_none() || rank < raw.ns_rank) {
+                    let parent = rd_u64(rec, vo) & FRN_MASK;
+                    let existing = raw.links.iter().position(|l| l.0 == parent);
+                    let better = existing.is_none_or(|k| rank < raw.links[k].2);
+                    if vo + 66 + n * 2 <= o + len && better {
                         let units: Vec<u16> = rec[vo + 66..vo + 66 + n * 2]
                             .chunks_exact(2)
                             .map(|c| u16::from_le_bytes([c[0], c[1]]))
                             .collect();
-                        raw.name = Some(String::from_utf16_lossy(&units));
-                        raw.ns_rank = rank;
-                        raw.parent = rd_u64(rec, vo) & FRN_MASK;
+                        let link = (parent, String::from_utf16_lossy(&units), rank);
+                        match existing {
+                            Some(k) => raw.links[k] = link,
+                            None => raw.links.push(link),
+                        }
                         raw.fn_size = rd_u64(rec, vo + 48);
                         if raw.mtime == 0 {
                             raw.mtime = filetime_to_unix(rd_i64(rec, vo + 16));
@@ -496,7 +501,7 @@ pub fn read_mft(
         next_usn: journal.next_usn,
         scanned_at: chrono::Utc::now().timestamp(),
     };
-    let live = raws.iter().filter(|r| r.in_use && r.name.is_some()).count();
+    let live = raws.iter().filter(|r| r.in_use).map(|r| r.links.len()).sum();
     let mut v = VolumeIndex::with_capacity(info, &vol.letter, ROOT_RECORD, live);
     let mut pending: Vec<(u32, u64)> = Vec::with_capacity(live);
     for (no, r) in raws.iter_mut().enumerate() {
@@ -505,7 +510,9 @@ pub fn read_mft(
         if !r.in_use || no < 16 || no == ROOT_RECORD {
             continue;
         }
-        let Some(name) = r.name.take() else { continue };
+        if r.links.is_empty() {
+            continue;
+        }
         let mut fl = flags_of_attrs(r.attrs);
         if r.dir {
             fl |= flag::DIR;
@@ -517,8 +524,12 @@ pub fn read_mft(
         } else {
             r.fn_size
         };
-        let idx = v.push(NONE, &name, fl, size, r.mtime, r.ctime, no);
-        pending.push((idx, r.parent));
+        // Le premier lien porte le numéro MFT (suivi par le journal USN) ; les autres liens
+        // physiques sont des entrées supplémentaires.
+        for (k, (parent, name, _)) in std::mem::take(&mut r.links).into_iter().enumerate() {
+            let idx = v.push(NONE, &name, fl, size, r.mtime, r.ctime, if k == 0 { no } else { 0 });
+            pending.push((idx, parent));
+        }
     }
     drop(raws);
     for (idx, parent) in pending {
@@ -559,9 +570,10 @@ mod tests {
         assert!(v.live() > 10_000);
         let sys32 = v.resolve_components(&["Windows", "System32"]).expect("C:\\Windows\\System32");
         assert!(v.is_dir(sys32));
-        let notepad = v.resolve_components(&["Windows", "System32", "notepad.exe"]).expect("notepad.exe");
-        assert!(v.size(notepad) > 10_000, "taille lue : {}", v.size(notepad));
-        assert!(v.mtime(notepad) > 1_000_000_000);
+        // cmd.exe est un lien physique vers WinSxS : il doit apparaître sous System32.
+        let cmd = v.resolve_components(&["Windows", "System32", "cmd.exe"]).expect("cmd.exe");
+        assert!(v.size(cmd) > 10_000, "taille lue : {}", v.size(cmd));
+        assert!(v.mtime(cmd) > 1_000_000_000);
 
         // Le journal voit la création d'un fichier.
         let j = vol.journal().unwrap();

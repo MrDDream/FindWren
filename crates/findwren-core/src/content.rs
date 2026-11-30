@@ -135,7 +135,7 @@ impl ContentIndex {
         let mut qp = QueryParser::for_index(&self.index, vec![self.f_body]);
         qp.set_conjunction_by_default();
         let (q, _errors) = qp.parse_query_lenient(text);
-        let top = searcher.search(&q, &TopDocs::with_limit(limit))?;
+        let top = searcher.search(&*q, &TopDocs::with_limit(limit))?;
         let mut out = HashSet::new();
         for (_, addr) in top {
             let d: TantivyDocument = searcher.doc(addr)?;

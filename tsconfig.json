@@ -12,5 +12,5 @@
     "isolatedModules": true,
     "types": ["svelte"]
   },
-  "include": ["ui/src/**/*.ts", "ui/src/**/*.svelte"]
+  "include": ["ui/src/**/*.ts", "ui/src/**/*.svelte", "ui/mock/**/*.ts"]
 }

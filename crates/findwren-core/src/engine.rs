@@ -1,7 +1,9 @@
 //! Chef d'orchestre de l'indexation : chargement de l'index enregistré, lecture des volumes,
 //! suivi en temps réel (journal USN) ou réanalyses périodiques, sauvegardes.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+#[cfg(windows)]
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
