@@ -33,6 +33,26 @@
   let recents = $state<Row[]>([]);
   let input: HTMLInputElement;
   let gen = 0;
+  let error = $state<string | null>(null);
+  let notice = $state<string | null>(null);
+  let contentEnabled = $state(false);
+  let noticeT: ReturnType<typeof setTimeout> | undefined;
+
+  function flash(msg: string) {
+    notice = msg;
+    clearTimeout(noticeT);
+    noticeT = setTimeout(() => (notice = null), 1800);
+  }
+
+  function loadSettings() {
+    api
+      .settingsGet()
+      .then((s) => {
+        applyAppearance(s.appearance);
+        contentEnabled = s.options.index_content;
+      })
+      .catch(() => {});
+  }
 
   function applyAppearance(a: Settings['appearance']) {
     const dark = a.theme === 'dark' || (a.theme === 'system' && matchMedia('(prefers-color-scheme: dark)').matches);
@@ -46,12 +66,14 @@
   }
 
   $effect(() => {
-    api.settingsGet().then((s) => applyAppearance(s.appearance)).catch(() => {});
+    loadSettings();
     loadRecents();
     const subs = [
       on<Settings['appearance']>('appearance', applyAppearance),
       on('launcher-open', () => {
         sel = 0;
+        error = null;
+        loadSettings();
         loadRecents();
         input?.focus();
         input?.select();
@@ -72,12 +94,21 @@
     }
     const filters = { ...emptyFilters(), kind: sc === 'files' ? 'files' : sc === 'dirs' ? 'dirs' : null };
     const t = setTimeout(async () => {
-      const r = await api.search({ tab: 'launcher', query, filters, sort: 'relevance', desc: false });
-      if (g !== gen || r.cancelled) return;
-      const rows = await api.rows('launcher', 0, 24);
-      if (g === gen) {
-        results = rows;
-        sel = 0;
+      try {
+        const r = await api.search({ tab: 'launcher', query, filters, sort: 'relevance', desc: false });
+        if (g !== gen || r.cancelled) return;
+        if (r.error) throw new Error(r.error);
+        const rows = await api.rows('launcher', 0, 24);
+        if (g === gen) {
+          results = rows;
+          error = null;
+          sel = 0;
+        }
+      } catch (e) {
+        if (g === gen) {
+          results = [];
+          error = e instanceof Error ? e.message : String(e);
+        }
       }
     }, 20);
     return () => clearTimeout(t);
@@ -105,13 +136,17 @@
       out.push({
         title: 'Actions',
         items: [
-          {
-            kind: 'action',
-            title: `Chercher « ${query} » dans le contenu`,
-            sub: 'Recherche plein texte (PDF, Word, Markdown)',
-            help: 'Lance une recherche dans le texte des documents indexés. Plus lente que la recherche par nom.',
-            run: () => openMain(`contenu:"${query.replace(/"/g, '')}"`),
-          },
+          ...(contentEnabled
+            ? [
+                {
+                  kind: 'action' as const,
+                  title: `Chercher « ${query} » dans le contenu`,
+                  sub: 'Recherche plein texte (PDF, Word, Markdown)',
+                  help: 'Lance une recherche dans le texte des documents indexés. Plus lente que la recherche par nom.',
+                  run: () => openMain(`contenu:"${query.replace(/"/g, '')}"`),
+                },
+              ]
+            : []),
           {
             kind: 'action',
             title: 'Ouvrir les résultats dans FindWren',
@@ -146,7 +181,7 @@
       else await api.open(it.row.path);
       hide();
     } catch (e) {
-      console.error(e);
+      error = `Ouverture impossible : ${e instanceof Error ? e.message : String(e)}`;
     }
   }
 
@@ -161,21 +196,33 @@
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
       sel = Math.max(0, sel - 1);
-    } else if (e.key === 'Tab') {
+    } else if (e.key === 'Tab' && document.activeElement === input) {
+      // Depuis le champ de saisie, Tab change de portée ; ailleurs il garde son rôle habituel.
       e.preventDefault();
       const i = SCOPES.findIndex((s) => s.id === scope);
       scope = SCOPES[(i + (e.shiftKey ? SCOPES.length - 1 : 1)) % SCOPES.length].id;
       sel = 0;
-    } else if (e.altKey && ['1', '2', '3', '4'].includes(e.key)) {
+    } else if (e.altKey && /^(Digit|Numpad)[1-4]$/.test(e.code)) {
+      // Position de la touche : Alt+1 fonctionne aussi en AZERTY (où la touche produit « & »).
       e.preventDefault();
-      scope = SCOPES[+e.key - 1].id;
+      scope = SCOPES[+e.code.slice(-1) - 1].id;
       sel = 0;
     } else if (e.key === 'Enter') {
       e.preventDefault();
       activate(current, e.ctrlKey);
-    } else if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'c') {
+    } else if (e.ctrlKey && e.shiftKey && e.code === 'KeyC') {
       e.preventDefault();
-      if (current?.row) writeText(current.row.path);
+      copy(current?.row);
+    }
+  }
+
+  async function copy(r: Row | undefined) {
+    if (!r) return;
+    try {
+      await writeText(r.path);
+      flash('Chemin copié');
+    } catch (e) {
+      error = String(e);
     }
   }
 
@@ -209,6 +256,9 @@
     {/each}
   </div>
 
+  {#if error}
+    <p class="lerr" role="alert">{error}</p>
+  {/if}
   <div class="body">
     <div class="results">
       {#each groups as g (g.title)}
@@ -264,7 +314,7 @@
         <div class="pbtns">
           <button type="button" onclick={() => activate(current)}>Ouvrir<kbd>Entrée</kbd></button>
           <button type="button" onclick={() => activate(current, true)}>Ouvrir l'emplacement<kbd>Ctrl Entrée</kbd></button>
-          <button type="button" onclick={() => writeText(r.path)}>Copier le chemin<kbd>Ctrl Maj C</kbd></button>
+          <button type="button" onclick={() => copy(r)}>Copier le chemin<kbd>Ctrl Maj C</kbd></button>
         </div>
       {:else if current}
         <strong class="pn">{current.title}</strong>
@@ -278,11 +328,23 @@
     <span><kbd>Tab</kbd> changer de portée</span>
     <span><kbd>Ctrl Entrée</kbd> ouvrir le dossier</span>
     <span style="flex: 1"></span>
+    {#if notice}<span class="notice" role="status">{notice}</span>{/if}
     <button type="button" class="link-btn full" onclick={() => openMain(q.trim())}>Ouvrir dans la fenêtre complète ↗</button>
   </footer>
 </div>
 
 <style>
+  .lerr {
+    margin: 0;
+    padding: 8px 18px;
+    background: var(--danger-soft, rgba(217, 45, 32, 0.08));
+    color: var(--danger-text);
+    font-size: 12.5px;
+  }
+  .notice {
+    color: var(--accent-strong);
+    font-weight: 500;
+  }
   :global(html),
   :global(body) {
     background: transparent;

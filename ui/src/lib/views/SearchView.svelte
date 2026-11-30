@@ -128,10 +128,10 @@
       move(-step);
     } else if (e.key === 'PageDown') {
       e.preventDefault();
-      move(Math.floor(viewH / rowH) * step);
+      move(Math.max(1, Math.floor(viewH / (tab.view === 'grid' ? gridRowH : rowH))) * step);
     } else if (e.key === 'PageUp') {
       e.preventDefault();
-      move(-Math.floor(viewH / rowH) * step);
+      move(-Math.max(1, Math.floor(viewH / (tab.view === 'grid' ? gridRowH : rowH))) * step);
     } else if (tab.view === 'grid' && e.key === 'ArrowRight' && e.target !== input) {
       move(1);
     } else if (tab.view === 'grid' && e.key === 'ArrowLeft' && e.target !== input) {
@@ -148,12 +148,18 @@
     } else if (shortcut('toggleDetails', e)) {
       e.preventDefault();
       store.update(tab.id, { details: !tab.details });
+    } else if ((e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) && current) {
+      // Touche Menu ou Maj+F10 : menu contextuel de l'élément sélectionné.
+      e.preventDefault();
+      const el = scroller?.querySelector('.row.on, .cell.on')?.getBoundingClientRect();
+      menu = { row: current, x: el ? el.left + 40 : 200, y: el ? el.bottom : 200 };
     } else if (e.key === 'F2' && current && !current.managed) {
       e.preventDefault();
       renaming = current;
     } else if (e.key === 'Delete' && current && !current.managed && (e.target !== input || !tab.query)) {
       e.preventDefault();
-      trash([current.path], current.size);
+      // Maj+Suppr : suppression définitive, comme dans l'Explorateur.
+      trash([current.path], current.size, { permanent: e.shiftKey });
     }
   }
 
@@ -233,6 +239,16 @@
     store.toast('Recherche enregistrée');
   }
 
+  // Indexation en cours : les résultats sont encore partiels.
+  const indexing = $derived.by(() => {
+    const st = store.status;
+    if (!st || st.state === 'ready') return '';
+    if (st.state === 'loading') return "Chargement de l'index… les résultats arrivent dans un instant.";
+    const v = st.volumes.find((x) => x.state === 'indexing');
+    const what = v ? `${v.label} : ${fmtNum(v.progress)} éléments lus` : 'en cours';
+    return `Indexation en cours (${what}) : les résultats sont encore incomplets.`;
+  });
+
   const footerMsg = $derived(
     current ? `1 élément sélectionné · ${current.is_dir ? 'dossier' : fmtSize(current.size)}` : 'Aucune sélection',
   );
@@ -261,7 +277,7 @@
         autocomplete="off"
         spellcheck="false"
       />
-      <kbd>Ctrl F</kbd>
+      {#if store.keyLabel('focusSearch')}<kbd>{store.keyLabel('focusSearch', ' ')}</kbd>{/if}
       <button type="button" class="ghost save" disabled={!tab.query.trim()} onclick={() => (saving = true)}>
         <Icon name="star" size={15} />Enregistrer
       </button>
@@ -367,7 +383,7 @@
         class:on={tab.details}
         aria-pressed={tab.details}
         aria-label="Volet de détails"
-        title="Volet de détails (Ctrl+D)"
+        title="Volet de détails ({store.keyLabel('toggleDetails', '+')})"
         onclick={() => store.update(tab.id, { details: !tab.details })}
       >
         <Icon name="panel" />
@@ -376,7 +392,19 @@
 
     <div class="body">
       <section class="results card" aria-label="Résultats">
-        {#if rs.contentUnavailable}
+        {#if indexing}
+          <div class="banner" role="status">
+            <Icon name="refresh" size={15} />
+            <span>{indexing}</span>
+          </div>
+        {/if}
+        {#if rs.error}
+          <div class="empty" role="alert">
+            <p class="strong">La recherche a échoué</p>
+            <p class="mono">{rs.error}</p>
+            <button type="button" class="btn" onclick={() => store.indexVersion++}>Réessayer</button>
+          </div>
+        {:else if rs.contentUnavailable}
           <div class="empty">
             <p class="strong">Recherche dans le contenu désactivée</p>
             <p>Activez « Indexer le contenu des documents » dans les paramètres pour chercher dans le texte des fichiers.</p>
@@ -384,11 +412,16 @@
           </div>
         {:else if rs.ready && rs.total === 0}
           <div class="empty">
-            <p class="strong">Aucun fichier ne correspond</p>
-            <p>Essayez un autre nom ou retirez un filtre.</p>
+            {#if store.status && store.status.state !== 'ready'}
+              <p class="strong">Aucun fichier trouvé pour l'instant</p>
+              <p>L'index est en cours de construction : les résultats apparaîtront au fur et à mesure.</p>
+            {:else}
+              <p class="strong">Aucun fichier ne correspond</p>
+              <p>Essayez un autre nom ou retirez un filtre.</p>
+            {/if}
           </div>
         {:else if tab.view === 'list'}
-          <div class="scroll" bind:this={scroller} bind:clientHeight={viewH} bind:clientWidth={viewW} onscroll={(e) => (scrollTop = e.currentTarget.scrollTop)}>
+          <div class="scroll" role="listbox" aria-label="Résultats" bind:this={scroller} bind:clientHeight={viewH} bind:clientWidth={viewW} onscroll={(e) => (scrollTop = e.currentTarget.scrollTop)}>
             <div class="inner" style="min-width: 640px">
               <div class="head">
                 {#each HEADS as h (h.key)}
@@ -433,7 +466,7 @@
             </div>
           </div>
         {:else}
-          <div class="scroll" bind:this={scroller} bind:clientHeight={viewH} bind:clientWidth={viewW} onscroll={(e) => (scrollTop = e.currentTarget.scrollTop)}>
+          <div class="scroll" role="listbox" aria-label="Résultats" bind:this={scroller} bind:clientHeight={viewH} bind:clientWidth={viewW} onscroll={(e) => (scrollTop = e.currentTarget.scrollTop)}>
             <div style="height: {Math.ceil(rs.total / gridCols) * gridRowH + 28}px; position: relative">
               {#each indices as i (i)}
                 {@const r = (void rs.version, rs.row(i))}
@@ -712,6 +745,17 @@
     margin-top: -4px;
     font-size: 12px;
     color: var(--text-3);
+  }
+  .banner {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 14px;
+    border-bottom: 1px solid var(--border);
+    background: var(--accent-soft);
+    color: var(--accent-strong);
+    font-size: 12.5px;
   }
   .empty {
     padding: 56px 16px;

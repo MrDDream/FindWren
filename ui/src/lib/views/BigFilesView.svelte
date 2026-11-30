@@ -1,7 +1,7 @@
 <script lang="ts">
   // Onglet « Gros fichiers » : répartition par famille et tableau trié par taille.
   import { openFile, reveal, trash } from '../actions';
-  import type { BigCategory, Row } from '../api';
+  import { api, type BigCategory, type Row } from '../api';
   import { emptyFilters, store, type Tab } from '../app.svelte';
   import FileIcon from '../components/FileIcon.svelte';
   import FileMenu from '../components/FileMenu.svelte';
@@ -19,14 +19,44 @@
   let selId = $state<number | null>(null);
   let menu = $state<{ row: Row; x: number; y: number } | null>(null);
 
+  /** Lignes affichées (le tableau n'est pas virtualisé : on en ajoute à la demande). */
+  let limit = $state(2000);
+  const MAX_LOADED = 200_000;
+
   $effect(() => {
     const params = { query: tab.query, filters: emptyFilters(), sort: 'size' as const, desc: true };
     void store.indexVersion;
+    let stale = false;
     const t = setTimeout(async () => {
-      if (await rs.run(params)) all = await rs.all(5000);
+      if (!(await rs.run(params)) || stale) return;
+      // Chargement par tranches : la répartition porte sur tous les fichiers trouvés.
+      const out: Row[] = [];
+      while (out.length < Math.min(rs.total, MAX_LOADED) && !stale) {
+        const part = await api.rows(tab.id, out.length, 10_000);
+        if (!part.length) break;
+        out.push(...part);
+      }
+      if (!stale) all = out;
     }, 60);
-    return () => clearTimeout(t);
+    return () => {
+      stale = true;
+      clearTimeout(t);
+    };
   });
+
+  const savedSearch = $derived(store.settings?.saved.find((x) => x.id === tab.savedId));
+  const isSaved = $derived(!!savedSearch && savedSearch.query === tab.query);
+
+  async function saveQuery() {
+    const s = store.settings;
+    if (!s || !tab.savedId) return;
+    const next = $state.snapshot(s);
+    const x = next.saved.find((y) => y.id === tab.savedId);
+    if (!x) return;
+    x.query = tab.query;
+    await store.saveSettings(next);
+    store.toast('Recherche enregistrée mise à jour');
+  }
 
   const grand = $derived(all.reduce((n, r) => n + r.size, 0));
   const breakdown = $derived(
@@ -65,7 +95,7 @@
   }
 
   $effect(() => {
-    store.footer = `Recherche enregistrée · ${tab.query}`;
+    store.footer = isSaved ? `Recherche enregistrée · ${tab.query}` : `Requête modifiée · ${tab.query}`;
   });
 </script>
 
@@ -83,7 +113,11 @@
         oninput={(e) => store.update(tab.id, { query: e.currentTarget.value })}
         spellcheck="false"
       />
-      <span class="saved"><Icon name="star" size={13} fill="currentColor" />Enregistrée</span>
+      {#if isSaved}
+        <span class="saved"><Icon name="star" size={13} fill="currentColor" />Enregistrée</span>
+      {:else if tab.savedId}
+        <button type="button" class="ghost save-q" onclick={saveQuery}><Icon name="star" size={13} />Enregistrer</button>
+      {/if}
     </div>
 
     <section class="card rep" aria-label="Répartition">
@@ -93,7 +127,9 @@
           {#if cat}
             {plural(rows.length, 'fichier', 'fichiers')} · {catLabel(cat).toLowerCase()}
           {:else}
-            {plural(all.length, 'fichier', 'fichiers')} correspondant{all.length > 1 ? 's' : ''} sur l'ensemble des volumes
+            {plural(rs.total, 'fichier', 'fichiers')} correspondant{rs.total > 1 ? 's' : ''} sur l'ensemble des volumes{rs.total > all.length
+              ? ` (répartition calculée sur les ${all.length.toLocaleString('fr-FR')} plus gros)`
+              : ''}
           {/if}
         </span>
         <span style="flex: 1"></span>
@@ -119,7 +155,7 @@
           <div class="head">
             <span>Nom</span><span>Emplacement</span><span class="sorted">Taille <span style="color: var(--accent)">↓</span></span><span>Modifié</span>
           </div>
-          {#each rows as r (r.id)}
+          {#each rows.slice(0, limit) as r (r.id)}
             <!-- svelte-ignore a11y_click_events_have_key_events -->
             <div
               class="row"
@@ -150,6 +186,11 @@
           {:else}
             {#if rs.ready}<p class="none">Aucun fichier ne correspond à cette recherche.</p>{/if}
           {/each}
+          {#if rows.length > limit}
+            <button type="button" class="ghost more" onclick={() => (limit += 2000)}>
+              Afficher {Math.min(2000, rows.length - limit).toLocaleString('fr-FR')} fichiers de plus ({(rows.length - limit).toLocaleString('fr-FR')} restants)
+            </button>
+          {/if}
         </div>
       </div>
       {#if current}
@@ -173,6 +214,21 @@
 {/if}
 
 <style>
+  .more {
+    width: 100%;
+    height: 40px;
+    color: var(--accent-strong);
+    font-size: 13px;
+  }
+  .save-q {
+    height: 28px;
+    padding: 0 10px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12.5px;
+    color: var(--accent-strong);
+  }
   .view {
     flex: 1;
     min-width: 0;

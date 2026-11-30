@@ -1,7 +1,8 @@
 <script lang="ts">
   // Menu d'actions d'un fichier (clic droit ou bouton « Plus d'actions »).
-  import { copyPath, openFile, openWith, reveal, trash } from '../actions';
+  import { copyPath, copyText, openFile, openWith, reveal, trash } from '../actions';
   import type { Row } from '../api';
+  import { store } from '../app.svelte';
   import Icon from './Icon.svelte';
 
   let {
@@ -22,7 +23,32 @@
     const onDoc = (e: MouseEvent) => {
       if (!el.contains(e.target as Node)) onclose();
     };
-    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && onclose();
+    // Navigation au clavier : flèches, Début/Fin, Échap ; le premier élément reçoit le focus.
+    const items = () => [...el.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')];
+    const prev = document.activeElement as HTMLElement | null;
+    items()[0]?.focus();
+    const onKey = (e: KeyboardEvent) => {
+      const list = items();
+      const i = list.indexOf(document.activeElement as HTMLButtonElement);
+      if (e.key === 'Escape' || e.key === 'Tab') {
+        e.preventDefault();
+        onclose();
+        prev?.focus();
+      } else if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        list[(i + 1) % list.length]?.focus();
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        list[(i - 1 + list.length) % list.length]?.focus();
+      } else if (e.key === 'Home') {
+        e.preventDefault();
+        list[0]?.focus();
+      } else if (e.key === 'End') {
+        e.preventDefault();
+        list[list.length - 1]?.focus();
+      }
+      e.stopPropagation();
+    };
     setTimeout(() => document.addEventListener('mousedown', onDoc));
     document.addEventListener('keydown', onKey);
     return () => {
@@ -42,7 +68,7 @@
     <Icon name="external" size={15} />Ouvrir<kbd style="margin-left: auto">Entrée</kbd>
   </button>
   <button type="button" class="menu-item" role="menuitem" onclick={act(() => reveal(row.path))}>
-    <Icon name="folder" size={15} />Ouvrir l'emplacement<kbd style="margin-left: auto">Ctrl Entrée</kbd>
+    <Icon name="folder" size={15} />Ouvrir l'emplacement{#if store.keyLabel('reveal')}<kbd style="margin-left: auto">{store.keyLabel('reveal', ' ')}</kbd>{/if}
   </button>
   {#if !row.is_dir}
     <button type="button" class="menu-item" role="menuitem" onclick={act(() => openWith(row.path))}>
@@ -51,9 +77,9 @@
   {/if}
   <div class="menu-sep"></div>
   <button type="button" class="menu-item" role="menuitem" onclick={act(() => copyPath(row.path))}>
-    <Icon name="copy" size={15} />Copier le chemin<kbd style="margin-left: auto">Ctrl Maj C</kbd>
+    <Icon name="copy" size={15} />Copier le chemin{#if store.keyLabel('copyPath')}<kbd style="margin-left: auto">{store.keyLabel('copyPath', ' ')}</kbd>{/if}
   </button>
-  <button type="button" class="menu-item" role="menuitem" onclick={act(() => copyPath(row.name))}>
+  <button type="button" class="menu-item" role="menuitem" onclick={act(() => copyText(row.name, 'Nom copié'))}>
     <Icon name="copy" size={15} />Copier le nom
   </button>
   {#if onrename && !row.managed}

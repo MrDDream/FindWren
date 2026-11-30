@@ -1,7 +1,8 @@
 // État global de la fenêtre principale : onglets, paramètres, état de l'index.
-import { api, on, type Filters, type IndexStatus, type Settings, type SideVolume, type SortKey } from './api';
+import { api, on, type Filters, type IndexStatus, type Settings, type ShortcutError, type SideVolume, type SortKey } from './api';
 import { ACCENTS } from './filetypes';
 import { debounce } from './format';
+import { loadKeyboardLayout, shortcutLabel } from './keys';
 
 export type TabKind = 'home' | 'search' | 'captures' | 'big' | 'dupes' | 'settings';
 
@@ -44,6 +45,14 @@ class AppStore {
   maximized = $state(false);
   /** Message central du pied de page, fourni par la vue active. */
   footer = $state('');
+  /** Raccourcis globaux refusés par Windows (déjà pris par une autre application…). */
+  shortcutErrors = $state<ShortcutError[]>([]);
+  /** Une combinaison est en cours de saisie dans les paramètres : les raccourcis sont suspendus. */
+  capturingKeys = $state(false);
+  /** Carte du clavier chargée (rafraîchit les libellés des raccourcis globaux). */
+  layoutReady = $state(false);
+  /** Onglets fermés récemment (Ctrl+Maj+T). */
+  private closed: Tab[] = [];
 
   active = $derived(this.tabs.find((t) => t.id === this.activeId) ?? this.tabs[0]);
 
@@ -71,6 +80,15 @@ class AppStore {
     }
     this.applyAppearance();
     this.restoreTabs();
+    loadKeyboardLayout().then(() => (this.layoutReady = true));
+    api.shortcutErrors().then((e) => (this.shortcutErrors = e)).catch(() => {});
+    on<ShortcutError[]>('shortcut-errors', (e) => {
+      const before = new Set(this.shortcutErrors.map((x) => x.keys));
+      this.shortcutErrors = e;
+      for (const x of e) {
+        if (!before.has(x.keys)) this.toast(`Raccourci ${shortcutLabel({ ...x, label: '', global: true })} indisponible : ${x.message}`, 'error');
+      }
+    });
     api.indexStatus().then((s) => (this.status = s)).catch(() => {});
     api.volumes().then((v) => (this.volumes = v)).catch(() => {});
 
@@ -197,9 +215,43 @@ class AppStore {
     this.persist();
   }
 
+  /** Libellé du raccourci d'une action (« Ctrl + F »), vide s'il n'y en a pas ou s'il est indisponible. */
+  keyLabel(action: string, sep = ' + '): string {
+    void this.layoutReady;
+    const s = this.settings?.shortcuts.find((x) => x.action === action);
+    if (!s || this.shortcutErrors.some((e) => e.action === action)) return '';
+    return shortcutLabel(s, sep);
+  }
+
+  /** Rouvre le dernier onglet fermé. */
+  reopen() {
+    const t = this.closed.pop();
+    if (!t) return;
+    const idx = this.tabs.findIndex((x) => x.id === this.activeId);
+    this.tabs.splice(idx + 1, 0, { ...t, id: newId() });
+    this.activate(this.tabs[idx + 1].id);
+  }
+
+  /** Active le n-ième onglet (Ctrl+1…8) ; 9 = le dernier. */
+  goto(n: number) {
+    const t = n >= 9 ? this.tabs[this.tabs.length - 1] : this.tabs[n - 1];
+    if (t) this.activate(t.id);
+  }
+
+  /** Déplace un onglet (glisser-déposer dans la barre de titre). */
+  moveTab(id: string, to: number) {
+    const from = this.tabs.findIndex((t) => t.id === id);
+    if (from < 0 || to === from) return;
+    const [t] = this.tabs.splice(from, 1);
+    this.tabs.splice(Math.max(0, Math.min(this.tabs.length, to)), 0, t);
+    this.persist();
+  }
+
   close(id: string) {
     const i = this.tabs.findIndex((t) => t.id === id);
     if (i < 0) return;
+    const gone = this.tabs[i];
+    if (gone.kind !== 'home') this.closed = [...this.closed.slice(-19), $state.snapshot(gone) as Tab];
     api.closeTab(id).catch(() => {});
     this.tabs.splice(i, 1);
     if (!this.tabs.length) this.tabs.push(this.blank('home'));
@@ -232,28 +284,4 @@ class AppStore {
 
 export const store = new AppStore();
 
-/** Correspondance d'un raccourci au format « Ctrl+Shift+C ». */
-export function matchKeys(e: KeyboardEvent, keys: string): boolean {
-  if (!keys) return false;
-  const parts = keys.split('+').map((p) => p.trim().toLowerCase());
-  const key = parts.pop() ?? '';
-  const want = {
-    ctrl: parts.includes('ctrl') || parts.includes('cmdorctrl') || parts.includes('control'),
-    shift: parts.includes('shift') || parts.includes('maj'),
-    alt: parts.includes('alt'),
-  };
-  if (e.ctrlKey !== want.ctrl || e.shiftKey !== want.shift || e.altKey !== want.alt) return false;
-  const k = e.key.toLowerCase();
-  const alias: Record<string, string> = { enter: 'enter', entrée: 'enter', space: ' ', espace: ' ', tab: 'tab', escape: 'escape' };
-  return k === (alias[key] ?? key);
-}
-
-/** Affichage français d'une combinaison : « Ctrl + Maj + C ». */
-export function prettyKeys(keys: string): string[] {
-  const map: Record<string, string> = { shift: 'Maj', space: 'Espace', enter: 'Entrée', cmdorctrl: 'Ctrl', control: 'Ctrl', escape: 'Échap' };
-  return keys
-    .split('+')
-    .map((k) => k.trim())
-    .filter(Boolean)
-    .map((k) => map[k.toLowerCase()] ?? (k.length === 1 ? k.toUpperCase() : k));
-}
+export { matchKeys, prettyKeys } from './keys';

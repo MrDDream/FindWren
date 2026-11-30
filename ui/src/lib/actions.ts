@@ -1,7 +1,7 @@
 // Actions sur les fichiers, partagées par toutes les vues.
 import { writeText } from '@tauri-apps/plugin-clipboard-manager';
 import { ask, open as openDialog } from '@tauri-apps/plugin-dialog';
-import { api, type Row } from './api';
+import { api, type BatchReport, type DeleteCheck, type Row } from './api';
 import { store } from './app.svelte';
 import { fmtSize, plural } from './format';
 
@@ -33,13 +33,17 @@ export async function openWith(path: string) {
   }
 }
 
-export async function copyPath(path: string) {
+export async function copyText(text: string, done = 'Copié') {
   try {
-    await writeText(path);
-    store.toast('Chemin copié');
+    await writeText(text);
+    store.toast(done);
   } catch (e) {
     fail(e);
   }
+}
+
+export async function copyPath(path: string) {
+  await copyText(path, 'Chemin copié');
 }
 
 export async function copyImage(path: string) {
@@ -51,27 +55,77 @@ export async function copyImage(path: string) {
   }
 }
 
-/** Met à la corbeille après confirmation. Renvoie les chemins supprimés. */
-export async function trash(paths: string[], totalBytes?: number): Promise<string[]> {
+const baseName = (p: string) => p.split(/[\\/]/).pop() || p;
+
+function describe(paths: string[], totalBytes?: number) {
+  const what = paths.length === 1 ? `« ${baseName(paths[0])} »` : plural(paths.length, 'élément', 'éléments');
+  return totalBytes ? `${what} (${fmtSize(totalBytes)})` : what;
+}
+
+function report(rep: BatchReport, doneLabel: (n: number) => string) {
+  if (rep.failed.length) {
+    const [p, why] = rep.failed[0];
+    const more = rep.failed.length > 1 ? ` (et ${rep.failed.length - 1} autre(s))` : '';
+    store.toast(`« ${baseName(p)} » : ${why}${more}`, 'error');
+  }
+  for (const [p, w] of rep.warnings ?? []) store.toast(`« ${baseName(p)} » : ${w}`, 'error');
+  if (rep.done.length) store.toast(doneLabel(rep.done.length));
+}
+
+/**
+ * Supprime après confirmation : corbeille quand c'est possible, sinon (lecteur réseau, clé USB,
+ * ou `permanent` demandé par Maj+Suppr) suppression définitive annoncée comme telle.
+ * Les éléments protégés (Windows, programmes) sont refusés. Renvoie les chemins supprimés.
+ */
+export async function trash(paths: string[], totalBytes?: number, opts: { permanent?: boolean } = {}): Promise<string[]> {
   if (!paths.length) return [];
-  const what = paths.length === 1 ? `« ${paths[0].split(/[\\/]/).pop()} »` : plural(paths.length, 'élément', 'éléments');
-  const size = totalBytes ? ` (${fmtSize(totalBytes)})` : '';
-  const ok = await ask(`Mettre ${what}${size} à la corbeille ?\nVous pourrez les restaurer depuis la corbeille de Windows.`, {
-    title: 'FindWren',
-    kind: 'warning',
-    okLabel: 'Mettre à la corbeille',
-    cancelLabel: 'Annuler',
-  });
-  if (!ok) return [];
+  let check: DeleteCheck;
   try {
-    const rep = await api.trash(paths);
-    if (rep.failed.length) store.toast(`${plural(rep.failed.length, 'élément', 'éléments')} non supprimé(s) : ${rep.failed[0][1]}`, 'error');
-    if (rep.done.length) store.toast(`${plural(rep.done.length, 'élément mis', 'éléments mis')} à la corbeille`);
-    return rep.done;
+    check = await api.deleteCheck(paths);
   } catch (e) {
     fail(e);
     return [];
   }
+  if (check.protected.length) {
+    const [p, why] = check.protected[0];
+    store.toast(`« ${baseName(p)} » : ${why}`, 'error');
+  }
+  const blocked = new Set(check.protected.map(([p]) => p));
+  const allowed = paths.filter((p) => !blocked.has(p));
+  if (!allowed.length) return [];
+  const sized = allowed.length === paths.length ? totalBytes : undefined;
+  const noBin = new Set(check.permanent);
+  const permanent = opts.permanent ? allowed : allowed.filter((p) => noBin.has(p));
+  const recyclable = opts.permanent ? [] : allowed.filter((p) => !noBin.has(p));
+  const done: string[] = [];
+  try {
+    if (recyclable.length) {
+      const ok = await ask(
+        `Mettre ${describe(recyclable, permanent.length ? undefined : sized)} à la corbeille ?\nVous pourrez les restaurer depuis la corbeille de Windows.`,
+        { title: 'FindWren', kind: 'warning', okLabel: 'Mettre à la corbeille', cancelLabel: 'Annuler' },
+      );
+      if (ok) {
+        const rep = await api.trash(recyclable);
+        report(rep, (n) => `${plural(n, 'élément mis', 'éléments mis')} à la corbeille`);
+        done.push(...rep.done);
+      }
+    }
+    if (permanent.length) {
+      const why = opts.permanent ? '' : "\nCe lecteur n'a pas de corbeille (lecteur réseau ou clé USB).";
+      const ok = await ask(
+        `Supprimer définitivement ${describe(permanent, recyclable.length ? undefined : sized)} ?${why}\nCette action est irréversible.`,
+        { title: 'FindWren', kind: 'warning', okLabel: 'Supprimer définitivement', cancelLabel: 'Annuler' },
+      );
+      if (ok) {
+        const rep = await api.deletePaths(permanent);
+        report(rep, (n) => `${plural(n, 'élément supprimé', 'éléments supprimés')} définitivement`);
+        done.push(...rep.done);
+      }
+    }
+  } catch (e) {
+    fail(e);
+  }
+  return done;
 }
 
 /** Déplace vers un dossier choisi. Renvoie les chemins déplacés. */
@@ -81,9 +135,8 @@ export async function moveTo(paths: string[]): Promise<string[]> {
   if (!dest || Array.isArray(dest)) return [];
   try {
     const rep = await api.move(paths, dest);
-    if (rep.failed.length) store.toast(`Déplacement impossible : ${rep.failed[0][1]}`, 'error');
-    if (rep.done.length) store.toast(`${plural(rep.done.length, 'élément déplacé', 'éléments déplacés')}`);
-    return rep.done;
+    report(rep, (n) => plural(n, 'élément déplacé', 'éléments déplacés'));
+    return [...rep.done, ...(rep.warnings ?? []).map(([p]) => p)];
   } catch (e) {
     fail(e);
     return [];

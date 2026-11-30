@@ -2,6 +2,7 @@
   // Volet de détails du fichier sélectionné.
   import { copyPath, openFile, reveal } from '../actions';
   import { api, type Row } from '../api';
+  import { store } from '../app.svelte';
   import { typeStyle } from '../filetypes';
   import { fmtDate, fmtSize } from '../format';
   import Icon from './Icon.svelte';
@@ -31,10 +32,10 @@
     </div>
     <div class="actions">
       <button type="button" class="btn primary" style="flex: 1" onclick={() => openFile(row.path)}>Ouvrir</button>
-      <button type="button" class="btn icon" aria-label="Ouvrir le dossier" title="Ouvrir l'emplacement (Ctrl+Entrée)" onclick={() => reveal(row.path)}>
+      <button type="button" class="btn icon" aria-label="Ouvrir le dossier" title="Ouvrir l'emplacement ({store.keyLabel('reveal', '+')})" onclick={() => reveal(row.path)}>
         <Icon name="folder" />
       </button>
-      <button type="button" class="btn icon" aria-label="Copier le chemin" title="Copier le chemin (Ctrl+Maj+C)" onclick={() => copyPath(row.path)}>
+      <button type="button" class="btn icon" aria-label="Copier le chemin" title="Copier le chemin ({store.keyLabel('copyPath', '+')})" onclick={() => copyPath(row.path)}>
         <Icon name="copy" />
       </button>
       <button type="button" class="btn icon" aria-label="Plus d'actions" onclick={onmore}><Icon name="more" /></button>

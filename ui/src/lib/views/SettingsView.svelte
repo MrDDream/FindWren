@@ -3,7 +3,8 @@
   import { openUrl } from '@tauri-apps/plugin-opener';
   import { ask, open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog';
   import { api, on, type ContentStatus, type Settings, type VolumeConfig } from '../api';
-  import { emptyFilters, prettyKeys, store, type Tab } from '../app.svelte';
+  import { emptyFilters, store, type Tab } from '../app.svelte';
+  import { BUILTIN_KEYS, captureKeys, DEFAULT_SHORTCUTS, prettyKeys } from '../keys';
   import Icon from '../components/Icon.svelte';
   import Logo from '../components/Logo.svelte';
   import Switch from '../components/Switch.svelte';
@@ -110,6 +111,12 @@
     { key: 'index_content', label: 'Indexer le contenu des documents', desc: 'Recherche dans le texte des PDF, Word et Markdown. Plus lent, index plus lourd.' },
     { key: 'compute_hashes', label: 'Calculer les empreintes pour les doublons', desc: 'Tâche de fond à faible priorité, uniquement sur secteur.' },
     { key: 'close_to_tray', label: 'Garder FindWren dans la zone de notification', desc: 'Fermer la fenêtre la masque ; la recherche rapide reste disponible.' },
+    { key: 'index_new_drives', label: 'Indexer automatiquement les nouveaux disques', desc: 'Clés USB et disques externes branchés plus tard sont indexés dès leur arrivée.' },
+    {
+      key: 'allow_system_changes',
+      label: 'Autoriser la modification des fichiers de Windows',
+      desc: 'Permet corbeille, déplacement et renommage dans Windows et Program Files. Déconseillé.',
+    },
   ];
 
   // ---------- Exclusions ----------
@@ -125,33 +132,56 @@
   }
 
   // ---------- Raccourcis ----------
-  function capture(e: KeyboardEvent) {
+  $effect(() => {
+    store.capturingKeys = capturing !== null;
+    return () => (store.capturingKeys = false);
+  });
+
+  const norm = (k: string) => k.toLowerCase().split('+').sort().join('+');
+
+  // Écoute en phase de capture : la combinaison ne déclenche rien d'autre (Ctrl+W ne ferme pas l'onglet).
+  $effect(() => {
     if (!capturing) return;
-    e.preventDefault();
-    e.stopPropagation();
-    if (e.key === 'Escape') {
+    const onKey = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      if (e.key === 'Escape') {
+        capturing = null;
+        return;
+      }
+      const action = capturing;
+      const sc = s?.shortcuts.find((x) => x.action === action);
+      if (!sc) return;
+      const got = captureKeys(e, sc.global);
+      if (!got) return;
+      if ('error' in got) {
+        store.toast(got.error, 'error');
+        return;
+      }
+      const clash =
+        s?.shortcuts.find((x) => x.action !== action && x.keys && norm(x.keys) === norm(got.keys))?.label ??
+        BUILTIN_KEYS.find((b) => norm(b.keys) === norm(got.keys))?.label;
+      if (clash) {
+        store.toast(`Cette combinaison sert déjà à « ${clash} ».`, 'error');
+        return;
+      }
       capturing = null;
-      return;
-    }
-    if (['Control', 'Shift', 'Alt', 'Meta'].includes(e.key)) return;
-    const parts: string[] = [];
-    if (e.ctrlKey) parts.push('Ctrl');
-    if (e.altKey) parts.push('Alt');
-    if (e.shiftKey) parts.push('Shift');
-    const key = e.key === ' ' ? 'Space' : e.key.length === 1 ? e.key.toUpperCase() : e.key;
-    parts.push(key);
-    const action = capturing;
-    capturing = null;
-    const sc = s?.shortcuts.find((x) => x.action === action);
-    if (sc?.global && parts.length < 2) {
-      store.toast('Un raccourci global doit comporter Ctrl, Alt ou Maj.', 'error');
-      return;
-    }
+      edit((n) => {
+        const x = n.shortcuts.find((y) => y.action === action);
+        if (x) x.keys = got.keys;
+      });
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  });
+
+  function resetShortcuts() {
     edit((n) => {
-      const x = n.shortcuts.find((y) => y.action === action);
-      if (x) x.keys = parts.join('+');
+      n.shortcuts = n.shortcuts.map((x) => ({ ...x, keys: DEFAULT_SHORTCUTS.find((d) => d.action === x.action)?.keys ?? x.keys }));
     });
   }
+
+  const shortcutError = (action: string) => store.shortcutErrors.find((e) => e.action === action);
 
   const THEMES = [
     { id: 'light', label: 'Clair', a: ['#FFFFFF', '#F6F7F9', '#E3E6EB'], b: ['#FFFFFF', '#F6F7F9', '#E3E6EB'] },
@@ -163,8 +193,6 @@
     store.footer = 'Les modifications sont enregistrées automatiquement';
   });
 </script>
-
-<svelte:window onkeydown={capture} />
 
 <div class="wrap">
   <nav class="snav" aria-label="Sections des paramètres">
@@ -282,22 +310,31 @@
             </header>
             <section class="card">
               {#each s.shortcuts as k (k.action)}
-                <div class="line">
-                  <span style="flex: 1; display: flex; align-items: center; gap: 10px">
-                    {k.label}
-                    {#if k.global}<span class="global">Global</span>{/if}
+                {@const err = shortcutError(k.action)}
+                <div class="line" class:bad={!!err}>
+                  <span class="sc-label">
+                    <span style="display: flex; align-items: center; gap: 10px">
+                      {k.label}
+                      {#if k.global}<span class="global">Global</span>{/if}
+                    </span>
+                    {#if err}<span class="ld err">Indisponible : {err.message}. Choisissez une autre combinaison.</span>{/if}
                   </span>
                   {#if capturing === k.action}
-                    <span class="capturing">Appuyez sur la combinaison… (Échap pour annuler)</span>
+                    <span class="capturing" aria-live="polite">Appuyez sur la combinaison… (Échap pour annuler)</span>
                   {:else}
                     <span class="keys">
-                      {#each prettyKeys(k.keys) as p, j (j)}{#if j > 0}<span class="plus">+</span>{/if}<kbd class="key">{p}</kbd>{/each}
+                      {#key store.layoutReady}
+                        {#each prettyKeys(k.keys, k.global) as p, j (j)}{#if j > 0}<span class="plus">+</span>{/if}<kbd class="key">{p}</kbd>{/each}
+                      {/key}
                     </span>
                   {/if}
-                  <button type="button" class="ghost mod" onclick={() => (capturing = capturing === k.action ? null : k.action)}>Modifier</button>
+                  <button type="button" class="ghost mod" onclick={() => (capturing = capturing === k.action ? null : k.action)}>
+                    {capturing === k.action ? 'Annuler' : 'Modifier'}
+                  </button>
                 </div>
               {/each}
             </section>
+            <button type="button" class="btn" style="align-self: flex-start" onclick={resetShortcuts}><Icon name="refresh" />Rétablir les raccourcis par défaut</button>
           {:else if sec === 'look'}
             <header>
               <h2>Apparence</h2>
@@ -376,6 +413,17 @@
 </div>
 
 <style>
+  .sc-label {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .ld.err {
+    color: var(--danger-text);
+    font-size: 12px;
+  }
   .wrap {
     flex: 1;
     min-height: 0;

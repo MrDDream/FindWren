@@ -11,8 +11,13 @@
   // svelte-ignore state_referenced_locally
   let text = $state(value);
   let input: HTMLInputElement;
+  let dlg: HTMLDivElement;
   $effect(() => {
+    const before = document.activeElement as HTMLElement | null;
     input?.focus();
+    return () => before?.focus();
+  });
+  $effect(() => {
     // Sélectionne le nom sans l'extension.
     const dot = value.lastIndexOf('.');
     input?.setSelectionRange(0, dot > 0 ? dot : value.length);
@@ -21,22 +26,41 @@
 
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <div class="backdrop" role="presentation" onmousedown={(e) => e.target === e.currentTarget && onclose()}>
-  <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-  <form
+  <div
     class="dlg card"
-    onsubmit={(e) => {
-      e.preventDefault();
-      onsubmit(text);
+    bind:this={dlg}
+    role="dialog"
+    aria-modal="true"
+    aria-label={title}
+    tabindex="-1"
+    onkeydown={(e) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        onclose();
+      } else if (e.key === 'Tab') {
+        // Le focus reste dans la boîte de dialogue.
+        const f = [...dlg.querySelectorAll<HTMLElement>('input, button')];
+        const i = f.indexOf(document.activeElement as HTMLElement);
+        const next = e.shiftKey ? (i <= 0 ? f.length - 1 : i - 1) : (i + 1) % f.length;
+        e.preventDefault();
+        f[next]?.focus();
+      }
     }}
-    onkeydown={(e) => e.key === 'Escape' && onclose()}
   >
-    <h2>{title}</h2>
-    <input class="text-input mono" bind:this={input} bind:value={text} aria-label={title} />
-    <div class="row">
-      <button type="button" class="btn" onclick={onclose}>Annuler</button>
-      <button type="submit" class="btn primary">{confirm}</button>
-    </div>
-  </form>
+    <form
+      onsubmit={(e) => {
+        e.preventDefault();
+        onsubmit(text);
+      }}
+    >
+      <h2>{title}</h2>
+      <input class="text-input mono" bind:this={input} bind:value={text} aria-label={title} />
+      <div class="row">
+        <button type="button" class="btn" onclick={onclose}>Annuler</button>
+        <button type="submit" class="btn primary">{confirm}</button>
+      </div>
+    </form>
+  </div>
 </div>
 
 <style>
@@ -53,10 +77,12 @@
   .dlg {
     width: 460px;
     padding: 20px;
+    box-shadow: var(--shadow-menu);
+  }
+  form {
     display: flex;
     flex-direction: column;
     gap: 14px;
-    box-shadow: var(--shadow-menu);
   }
   h2 {
     margin: 0;

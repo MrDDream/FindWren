@@ -16,6 +16,27 @@
     };
   });
 
+  // Réorganisation des onglets par glisser-déposer.
+  let dragId = $state<string | null>(null);
+  let dropAt = $state<number | null>(null);
+
+  function onDragOver(e: DragEvent, i: number) {
+    if (!dragId) return;
+    e.preventDefault();
+    const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    dropAt = e.clientX < r.left + r.width / 2 ? i : i + 1;
+  }
+
+  function onDrop(e: DragEvent) {
+    e.preventDefault();
+    if (dragId && dropAt !== null) {
+      const from = store.tabs.findIndex((t) => t.id === dragId);
+      store.moveTab(dragId, dropAt > from ? dropAt - 1 : dropAt);
+    }
+    dragId = null;
+    dropAt = null;
+  }
+
   function onAux(e: MouseEvent, id: string) {
     if (e.button === 1) {
       e.preventDefault();
@@ -29,11 +50,30 @@
     <Logo size={20} />
     <span data-tauri-drag-region>FindWren</span>
   </div>
-  <nav aria-label="Onglets" class="tabs">
-    {#each store.tabs as t (t.id)}
+  <div aria-label="Onglets" class="tabs" role="tablist">
+    {#each store.tabs as t, i (t.id)}
       {@const on = t.id === store.active?.id}
-      <div class="tab" class:on role="presentation" onauxclick={(e) => onAux(e, t.id)}>
-        <button type="button" class="tab-main" aria-current={on ? 'page' : undefined} onclick={() => store.activate(t.id)} title={store.title(t)}>
+      <div
+        class="tab"
+        class:on
+        class:drop-before={dropAt === i && dragId !== t.id}
+        class:drop-after={dropAt === i + 1 && i === store.tabs.length - 1}
+        role="presentation"
+        draggable="true"
+        ondragstart={(e) => {
+          dragId = t.id;
+          e.dataTransfer?.setData('text/plain', t.id);
+          if (e.dataTransfer) e.dataTransfer.effectAllowed = 'move';
+        }}
+        ondragover={(e) => onDragOver(e, i)}
+        ondrop={onDrop}
+        ondragend={() => {
+          dragId = null;
+          dropAt = null;
+        }}
+        onauxclick={(e) => onAux(e, t.id)}
+      >
+        <button type="button" class="tab-main" role="tab" aria-selected={on} onclick={() => store.activate(t.id)} title={store.title(t)}>
           <Icon name={t.kind === 'settings' ? 'sliders' : t.kind === 'dupes' ? 'copy' : t.kind === 'captures' ? 'image' : 'search'} size={14} stroke={2} />
           <span class="ellipsis">{store.title(t)}</span>
         </button>
@@ -42,10 +82,10 @@
         </button>
       </div>
     {/each}
-    <button type="button" class="new-tab" aria-label="Nouvel onglet" title="Nouvel onglet (Ctrl+T)" onclick={() => store.open('home')}>
+    <button type="button" class="new-tab" aria-label="Nouvel onglet" title="Nouvel onglet ({store.keyLabel('newTab', '+')})" onclick={() => store.open('home')}>
       <Icon name="plus" size={16} stroke={2} />
     </button>
-  </nav>
+  </div>
   <span class="drag" data-tauri-drag-region></span>
   <div class="win">
     <button type="button" aria-label="Réduire" onclick={() => win.minimize()}><Icon name="minimize" size={14} stroke={1.6} /></button>
@@ -57,6 +97,12 @@
 </header>
 
 <style>
+  .tab.drop-before {
+    box-shadow: inset 2px 0 0 var(--accent);
+  }
+  .tab.drop-after {
+    box-shadow: inset -2px 0 0 var(--accent);
+  }
   .titlebar {
     flex: none;
     display: flex;

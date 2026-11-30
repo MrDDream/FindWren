@@ -21,7 +21,14 @@
   }
 
   function onKey(e: KeyboardEvent) {
-    if (matchKeys(e, keys('newTab'))) {
+    if (store.capturingKeys) return;
+    if (e.ctrlKey && e.shiftKey && !e.altKey && e.code === 'KeyT') {
+      e.preventDefault();
+      store.reopen();
+    } else if (e.ctrlKey && !e.shiftKey && !e.altKey && /^Digit[1-9]$/.test(e.code)) {
+      e.preventDefault();
+      store.goto(Number(e.code.slice(5)));
+    } else if (matchKeys(e, keys('newTab'))) {
       e.preventDefault();
       store.open('home');
     } else if (matchKeys(e, keys('closeTab'))) {

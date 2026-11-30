@@ -247,6 +247,19 @@ mockIPC(
         return { version: '0.1.0', platform: 'windows', repository: 'https://github.com/MrDDream/FindWren' };
       case 'image_info':
         return { width: 1920, height: 1080 };
+      case 'shortcut_errors':
+        return [];
+      case 'delete_check': {
+        const paths = (a.paths as string[]) ?? [];
+        return {
+          permanent: paths.filter((p) => p.startsWith('\\\\')),
+          protected: paths.filter((p) => /^C:\\Windows/i.test(p)).map((p) => [p, 'Élément protégé de Windows ou d\'un programme installé']),
+        };
+      }
+      case 'trash_paths':
+      case 'delete_paths':
+      case 'move_paths':
+        return { done: a.paths ?? [], failed: [], warnings: [] };
       default:
         return null;
     }

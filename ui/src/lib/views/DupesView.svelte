@@ -22,7 +22,9 @@
     mode = s.mode;
     if (full) {
       groups = s.groups;
-      checked = autoSel('old');
+      // En mode « Nom et taille », rien ne prouve que les fichiers sont identiques : aucune
+      // présélection, l'utilisateur coche lui-même.
+      checked = s.mode === 'hash' ? autoSel('old') : {};
     }
   }
 

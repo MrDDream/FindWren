@@ -102,6 +102,7 @@ export interface SavedSearch {
 }
 
 export interface Settings {
+  version: number;
   volumes: VolumeConfig[];
   options: {
     start_with_windows: boolean;
@@ -109,6 +110,8 @@ export interface Settings {
     index_content: boolean;
     compute_hashes: boolean;
     close_to_tray: boolean;
+    index_new_drives: boolean;
+    allow_system_changes: boolean;
   };
   exclusions: Exclusion[];
   shortcuts: Shortcut[];
@@ -155,6 +158,20 @@ export interface ContentStatus {
 export interface BatchReport {
   done: string[];
   failed: [string, string][];
+  warnings: [string, string][];
+}
+
+export interface DeleteCheck {
+  /** Lecteur sans corbeille : la suppression serait définitive. */
+  permanent: string[];
+  /** Éléments protégés, avec la raison. */
+  protected: [string, string][];
+}
+
+export interface ShortcutError {
+  action: string;
+  keys: string;
+  message: string;
 }
 
 export const api = {
@@ -174,6 +191,9 @@ export const api = {
   reveal: (path: string) => invoke<void>('reveal_path', { path }),
   openWith: (path: string) => invoke<void>('open_with', { path }),
   trash: (paths: string[]) => invoke<BatchReport>('trash_paths', { paths }),
+  deleteCheck: (paths: string[]) => invoke<DeleteCheck>('delete_check', { paths }),
+  deletePaths: (paths: string[]) => invoke<BatchReport>('delete_paths', { paths }),
+  shortcutErrors: () => invoke<ShortcutError[]>('shortcut_errors'),
   move: (paths: string[], dest: string) => invoke<BatchReport>('move_paths', { paths, dest }),
   rename: (path: string, name: string) => invoke<string>('rename_path', { path, name }),
   copyImage: (path: string) => invoke<void>('copy_image', { path }),

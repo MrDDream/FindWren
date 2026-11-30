@@ -52,7 +52,7 @@
   <button type="button" class="new" onclick={() => store.open('home')}>
     <Icon name="plus" size={16} stroke={2.2} />
     <span class="ellipsis" style="flex: 1; text-align: left">Nouvelle recherche</span>
-    <span class="keys"><kbd>Ctrl</kbd><kbd>T</kbd></span>
+    {#if store.keyLabel('newTab')}<span class="keys">{#each store.keyLabel('newTab', '|').split('|') as k (k)}<kbd>{k}</kbd>{/each}</span>{/if}
   </button>
 
   <div class="group">
