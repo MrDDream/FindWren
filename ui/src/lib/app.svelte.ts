@@ -83,6 +83,10 @@ class AppStore {
     this.applyAppearance();
     this.restoreTabs();
     loadKeyboardLayout().then(() => (this.layoutReady = true));
+    // Mises à jour : vérification discrète en arrière-plan.
+    import('./updates.svelte').then(({ updates }) =>
+      updates.start((v) => this.toast(`FindWren ${v} est disponible : Paramètres › À propos pour l'installer.`)),
+    );
     api.shortcutErrors().then((e) => (this.shortcutErrors = e)).catch(() => {});
     api.serviceState().then((s) => (this.service = s)).catch(() => {});
     on<ServiceState>('service-state', (s) => {

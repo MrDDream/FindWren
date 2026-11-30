@@ -5,6 +5,7 @@
   import { api, on, type ContentStatus, type Settings, type VolumeConfig } from '../api';
   import { emptyFilters, store, type Tab } from '../app.svelte';
   import { BUILTIN_KEYS, captureKeys, DEFAULT_SHORTCUTS, prettyKeys } from '../keys';
+  import { updates } from '../updates.svelte';
   import Icon from '../components/Icon.svelte';
   import Logo from '../components/Logo.svelte';
   import Switch from '../components/Switch.svelte';
@@ -400,13 +401,30 @@
               <Logo size={56} />
               <div class="ab">
                 <strong class="name">FindWren</strong>
-                <span class="sub">Version {info?.version ?? '…'} · aperçu</span>
+                <span class="sub">Version {info?.version ?? '…'}</span>
                 <p>
                   Recherche instantanée de fichiers pour Windows : l'index est construit à partir de la table MFT des volumes NTFS, puis tenu à jour grâce au journal USN. Les
                   partages réseau et les clés USB sont analysés à intervalle régulier.
                 </p>
+                <div class="update" aria-live="polite">
+                  {#if updates.progress}
+                    <span>
+                      Téléchargement de la version {updates.available?.version}…
+                      {updates.progress.total ? `${Math.round((updates.progress.done / updates.progress.total) * 100)} %` : fmtSize(updates.progress.done)}
+                    </span>
+                  {:else if updates.available}
+                    <span><strong>Version {updates.available.version} disponible.</strong> L'installation relance FindWren (Windows demandera une autorisation).</span>
+                    <button type="button" class="btn primary" onclick={() => updates.install()}><Icon name="export" />Installer la mise à jour</button>
+                  {:else if updates.checking}
+                    <span>Recherche de mises à jour…</span>
+                  {:else if updates.error}
+                    <span class="err-txt">Vérification impossible : {updates.error}</span>
+                  {:else if updates.lastCheck}
+                    <span>FindWren est à jour.</span>
+                  {/if}
+                </div>
                 <div class="row">
-                  <button type="button" class="btn" onclick={() => openUrl(`${info?.repository ?? 'https://github.com/MrDDream/FindWren'}/releases`)}>
+                  <button type="button" class="btn" disabled={updates.checking || !!updates.progress} onclick={() => updates.check()}>
                     <Icon name="refresh" />Rechercher des mises à jour
                   </button>
                   <span class="src">Code source : <button type="button" class="link-btn" onclick={() => openUrl(info?.repository ?? 'https://github.com/MrDDream/FindWren')}>github.com/MrDDream/FindWren</button></span>
@@ -422,6 +440,20 @@
 </div>
 
 <style>
+  .update {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+    font-size: 13px;
+    color: var(--text-2);
+  }
+  .update:empty {
+    display: none;
+  }
+  .err-txt {
+    color: var(--danger-text);
+  }
   .sc-label {
     flex: 1;
     min-width: 0;
