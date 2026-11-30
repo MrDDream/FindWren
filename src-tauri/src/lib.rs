@@ -3,6 +3,7 @@
 mod backend;
 mod commands;
 mod fileops;
+mod shell;
 mod shortcuts;
 mod state;
 mod system;
@@ -111,6 +112,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_clipboard_manager::init())
+        .plugin(tauri_plugin_drag::init())
         .register_asynchronous_uri_scheme_protocol("thumb", |ctx, request, responder| {
             let app = ctx.app_handle().clone();
             let Some(st) = app.try_state::<Arc<AppState>>().map(|s| s.inner().clone()) else {
@@ -119,14 +121,17 @@ pub fn run() {
             };
             let uri = request.uri().clone();
             let st2 = st.clone();
-            st.thumbs.spawn(move || {
-                let resp = match thumbs::parse_uri(&uri).and_then(|(p, s)| st2.thumbs.get(&p, s)) {
-                    Some(bytes) => tauri::http::Response::builder()
+            st.thumbs.spawn(move |dropped| {
+                let found =
+                    if dropped { None } else { thumbs::parse_uri(&uri).and_then(|(p, s)| st2.thumbs.get(&p, s)) };
+                let resp = match found {
+                    Some(t) => tauri::http::Response::builder()
                         .status(200)
-                        .header("Content-Type", "image/jpeg")
-                        .header("Cache-Control", "max-age=86400")
-                        .body(bytes),
-                    None => tauri::http::Response::builder().status(404).body(Vec::new()),
+                        .header("Content-Type", t.mime)
+                        // L'URL contient la date de modification : le cache peut être long.
+                        .header("Cache-Control", "max-age=604800")
+                        .body(t.bytes),
+                    None => tauri::http::Response::builder().status(if dropped { 503 } else { 404 }).body(Vec::new()),
                 };
                 responder.respond(resp.unwrap());
             });
@@ -190,6 +195,9 @@ pub fn run() {
             commands::delete_paths,
             commands::shortcut_errors,
             commands::service_state,
+            commands::copy_files,
+            commands::show_properties,
+            commands::shell_menu,
             commands::service_start,
             commands::move_paths,
             commands::rename_path,

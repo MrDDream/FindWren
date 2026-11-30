@@ -1,7 +1,8 @@
 <script lang="ts">
   // Onglet de recherche : filtres, tri par colonne, liste virtualisée ou grille, volet de détails.
   import { open as openDialog } from '@tauri-apps/plugin-dialog';
-  import { copyPath, openFile, rename, reveal, trash } from '../actions';
+  import { SvelteSet } from 'svelte/reactivity';
+  import { copyFiles, copyPaths, openFile, openMany, rename, reveal, shellMenu, showProperties, startDrag, trash } from '../actions';
   import { api, type Category, type Row, type SortKey } from '../api';
   import { matchKeys, store, type Tab } from '../app.svelte';
   import DetailsPane from '../components/DetailsPane.svelte';
@@ -26,7 +27,10 @@
   let scrollTop = $state(0);
   let viewH = $state(600);
   let viewW = $state(800);
-  let menu = $state<{ row: Row; x: number; y: number } | null>(null);
+  let menu = $state<{ row: Row; rows?: Row[]; x: number; y: number } | null>(null);
+  /** Sélection multiple (indices) ; vide = seulement l'élément sous le curseur `sel`. */
+  const selected = new SvelteSet<number>();
+  let anchor = 0;
   let renaming = $state<Row | null>(null);
   let saving = $state(false);
 
@@ -60,6 +64,8 @@
     if (key !== lastKey) {
       lastKey = key;
       sel = 0;
+      anchor = 0;
+      selected.clear();
       if (scroller) scroller.scrollTop = 0;
     }
   });
@@ -106,11 +112,87 @@
     else if (top + rowH > scroller.scrollTop + viewH - 38) scroller.scrollTop = top + rowH - viewH + 38;
   }
 
-  function move(delta: number) {
+  // ---------- Sélection ----------
+  const isOn = (i: number) => (selected.size ? selected.has(i) : i === sel);
+
+  /** Indices sélectionnés (au moins l'élément sous le curseur). */
+  function selIndices(): number[] {
+    if (selected.size) return [...selected].sort((a, b) => a - b);
+    return rs.total ? [sel] : [];
+  }
+
+  /** Lignes sélectionnées (chargées au besoin). */
+  async function selRows(): Promise<Row[]> {
+    return rs.collect(selIndices());
+  }
+
+  function selectRange(a: number, b: number, add: boolean) {
+    if (!add) selected.clear();
+    const [lo, hi] = a < b ? [a, b] : [b, a];
+    // Garde-fou : au-delà, la sélection reste possible mais par Ctrl+A.
+    for (let i = lo; i <= Math.min(hi, lo + 200_000); i++) selected.add(i);
+  }
+
+  /** Clic : seul, Ctrl+clic (ajoute/retire), Maj+clic (plage depuis l'ancre). */
+  function onRowClick(e: MouseEvent, i: number) {
+    if (e.shiftKey) {
+      selectRange(anchor, i, e.ctrlKey);
+    } else if (e.ctrlKey) {
+      if (!selected.size) selected.add(sel);
+      if (selected.has(i)) selected.delete(i);
+      else selected.add(i);
+      anchor = i;
+    } else {
+      selected.clear();
+      anchor = i;
+    }
+    sel = i;
+  }
+
+  function move(delta: number, extend = false) {
     if (!rs.total) return;
     sel = Math.max(0, Math.min(rs.total - 1, sel + delta));
+    if (extend) selectRange(anchor, sel, false);
+    else {
+      selected.clear();
+      anchor = sel;
+    }
     ensureVisible(sel);
   }
+
+  // ---------- Glisser vers l'Explorateur ----------
+  let press: { x: number; y: number; i: number } | null = null;
+
+  function onPress(e: MouseEvent, i: number) {
+    if (e.button !== 0 || e.shiftKey || e.ctrlKey) return;
+    press = { x: e.clientX, y: e.clientY, i };
+  }
+
+  $effect(() => {
+    const onMoveDoc = async (e: MouseEvent) => {
+      if (!press || !(e.buttons & 1)) {
+        press = null;
+        return;
+      }
+      if (Math.hypot(e.clientX - press.x, e.clientY - press.y) < 6) return;
+      const i = press.i;
+      press = null;
+      // Glisser un élément hors de la sélection le sélectionne seul.
+      if (!isOn(i)) {
+        selected.clear();
+        sel = anchor = i;
+      }
+      const rows = await selRows();
+      startDrag(rows.map((r) => r.path));
+    };
+    const onUp = () => (press = null);
+    document.addEventListener('mousemove', onMoveDoc);
+    document.addEventListener('mouseup', onUp);
+    return () => {
+      document.removeEventListener('mousemove', onMoveDoc);
+      document.removeEventListener('mouseup', onUp);
+    };
+  });
 
   // ---------- Clavier ----------
   function shortcut(action: string, e: KeyboardEvent) {
@@ -118,48 +200,72 @@
     return s ? matchKeys(e, s.keys) : false;
   }
 
-  function onKey(e: KeyboardEvent) {
+  async function onKey(e: KeyboardEvent) {
     const step = tab.view === 'grid' ? gridCols : 1;
+    const inText = e.target === input && !!tab.query;
+    const page = Math.max(1, Math.floor(viewH / (tab.view === 'grid' ? gridRowH : rowH))) * step;
     if (e.key === 'ArrowDown') {
       e.preventDefault();
-      move(step);
+      move(step, e.shiftKey);
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
-      move(-step);
+      move(-step, e.shiftKey);
     } else if (e.key === 'PageDown') {
       e.preventDefault();
-      move(Math.max(1, Math.floor(viewH / (tab.view === 'grid' ? gridRowH : rowH))) * step);
+      move(page, e.shiftKey);
     } else if (e.key === 'PageUp') {
       e.preventDefault();
-      move(-Math.max(1, Math.floor(viewH / (tab.view === 'grid' ? gridRowH : rowH))) * step);
+      move(-page, e.shiftKey);
+    } else if ((e.key === 'Home' || e.key === 'End') && e.target !== input) {
+      e.preventDefault();
+      move(e.key === 'Home' ? -rs.total : rs.total, e.shiftKey);
     } else if (tab.view === 'grid' && e.key === 'ArrowRight' && e.target !== input) {
-      move(1);
+      move(1, e.shiftKey);
     } else if (tab.view === 'grid' && e.key === 'ArrowLeft' && e.target !== input) {
-      move(-1);
+      move(-1, e.shiftKey);
+    } else if (e.ctrlKey && !e.shiftKey && !e.altKey && e.code === 'KeyA' && e.target !== input) {
+      e.preventDefault();
+      selectRange(0, rs.total - 1, false);
+    } else if (e.key === 'Escape' && selected.size) {
+      selected.clear();
     } else if (shortcut('reveal', e)) {
       e.preventDefault();
       if (current) reveal(current.path);
+    } else if (e.key === 'Enter' && e.altKey && current) {
+      // Alt+Entrée : propriétés, comme dans l'Explorateur.
+      e.preventDefault();
+      showProperties(current.path);
     } else if (e.key === 'Enter' && !e.ctrlKey && !e.altKey) {
       e.preventDefault();
-      if (current) openFile(current.path);
+      openMany((await selRows()).map((r) => r.path));
     } else if (shortcut('copyPath', e)) {
       e.preventDefault();
-      if (current) copyPath(current.path);
+      copyPaths((await selRows()).map((r) => r.path));
+    } else if (e.ctrlKey && !e.shiftKey && !e.altKey && (e.code === 'KeyC' || e.code === 'KeyX') && !inText && window.getSelection()?.isCollapsed !== false) {
+      // Ctrl+C / Ctrl+X : les fichiers eux-mêmes, à coller dans l'Explorateur.
+      e.preventDefault();
+      copyFiles((await selRows()).map((r) => r.path), e.code === 'KeyX');
     } else if (shortcut('toggleDetails', e)) {
       e.preventDefault();
       store.update(tab.id, { details: !tab.details });
     } else if ((e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) && current) {
-      // Touche Menu ou Maj+F10 : menu contextuel de l'élément sélectionné.
+      // Touche Menu ou Maj+F10 : menu contextuel de la sélection.
       e.preventDefault();
-      const el = scroller?.querySelector('.row.on, .cell.on')?.getBoundingClientRect();
-      menu = { row: current, x: el ? el.left + 40 : 200, y: el ? el.bottom : 200 };
-    } else if (e.key === 'F2' && current && !current.managed) {
+      const el = scroller?.querySelector('.row.cur, .cell.cur')?.getBoundingClientRect();
+      menu = { row: current, rows: await selRows(), x: el ? el.left + 40 : 200, y: el ? el.bottom : 200 };
+    } else if (e.key === 'F2' && current && !current.managed && selIndices().length === 1) {
       e.preventDefault();
       renaming = current;
-    } else if (e.key === 'Delete' && current && !current.managed && (e.target !== input || !tab.query)) {
+    } else if (e.key === 'Delete' && current && (e.target !== input || !tab.query)) {
       e.preventDefault();
+      const rows = (await selRows()).filter((r) => !r.managed);
       // Maj+Suppr : suppression définitive, comme dans l'Explorateur.
-      trash([current.path], current.size, { permanent: e.shiftKey });
+      const done = await trash(
+        rows.map((r) => r.path),
+        rows.reduce((n, r) => n + (r.is_dir ? 0 : r.size), 0) || undefined,
+        { permanent: e.shiftKey },
+      );
+      if (done.length) selected.clear();
     }
   }
 
@@ -222,11 +328,19 @@
     else store.update(tab.id, { sort: k, desc: k === 'size' || k === 'mtime' });
   }
 
-  function onContext(e: MouseEvent, i: number, r: Row | undefined) {
+  async function onContext(e: MouseEvent, i: number, r: Row | undefined) {
     if (!r) return;
     e.preventDefault();
+    // Clic droit hors de la sélection : l'élément seul.
+    if (!isOn(i)) {
+      selected.clear();
+      anchor = i;
+    }
     sel = i;
-    menu = { row: r, x: e.clientX, y: e.clientY };
+    const rows = await selRows();
+    // Maj+clic droit : directement le menu de l'Explorateur.
+    if (e.shiftKey) shellMenu(rows.map((x) => x.path));
+    else menu = { row: r, rows, x: e.clientX, y: e.clientY };
   }
 
   async function saveSearch(label: string) {
@@ -249,8 +363,32 @@
     return `Indexation en cours (${what}) : les résultats sont encore incomplets.`;
   });
 
+  // Taille totale de la sélection (calculée sur les lignes chargées, par lots).
+  let selBytes = $state<number | null>(null);
+  $effect(() => {
+    const n = selected.size;
+    void rs.version;
+    if (n < 2) {
+      selBytes = null;
+      return;
+    }
+    let stale = false;
+    const t = setTimeout(async () => {
+      const rows = n <= 20_000 ? await selRows() : [];
+      if (!stale) selBytes = n <= 20_000 ? rows.reduce((s, r) => s + (r.is_dir ? 0 : r.size), 0) : null;
+    }, 120);
+    return () => {
+      stale = true;
+      clearTimeout(t);
+    };
+  });
+
   const footerMsg = $derived(
-    current ? `1 élément sélectionné · ${current.is_dir ? 'dossier' : fmtSize(current.size)}` : 'Aucune sélection',
+    selected.size > 1
+      ? `${fmtNum(selected.size)} éléments sélectionnés${selBytes !== null ? ` · ${fmtSize(selBytes)}` : ''}`
+      : current
+        ? `1 élément sélectionné · ${current.is_dir ? 'dossier' : fmtSize(current.size)}`
+        : 'Aucune sélection',
   );
 
   $effect(() => {
@@ -436,12 +574,14 @@
                   <!-- svelte-ignore a11y_click_events_have_key_events -->
                   <div
                     class="row"
-                    class:on={i === sel}
+                    class:on={isOn(i)}
+                    class:cur={i === sel}
                     style="top: {i * rowH}px; height: {rowH}px"
                     role="option"
                     tabindex="-1"
-                    aria-selected={i === sel}
-                    onclick={() => (sel = i)}
+                    aria-selected={isOn(i)}
+                    onclick={(e) => onRowClick(e, i)}
+                    onmousedown={(e) => onPress(e, i)}
                     ondblclick={() => r && openFile(r.path)}
                     oncontextmenu={(e) => onContext(e, i, r)}
                   >
@@ -475,12 +615,14 @@
                 <!-- svelte-ignore a11y_click_events_have_key_events -->
                 <div
                   class="cell"
-                  class:on={i === sel}
+                  class:on={isOn(i)}
+                  class:cur={i === sel}
                   role="option"
                   tabindex="-1"
-                  aria-selected={i === sel}
+                  aria-selected={isOn(i)}
+                  onmousedown={(e) => onPress(e, i)}
                   style="top: {14 + line * gridRowH}px; left: calc(14px + {col} * ((100% - 28px - {(gridCols - 1) * 12}px) / {gridCols} + 12px)); width: calc((100% - 28px - {(gridCols - 1) * 12}px) / {gridCols})"
-                  onclick={() => (sel = i)}
+                  onclick={(e) => onRowClick(e, i)}
                   ondblclick={() => r && openFile(r.path)}
                   oncontextmenu={(e) => onContext(e, i, r)}
                 >
@@ -496,7 +638,26 @@
         {/if}
       </section>
 
-      {#if tab.details && current}
+      {#if tab.details && selected.size > 1}
+        <aside class="card multi" aria-label="Sélection">
+          <Icon name="copy" size={28} color="var(--accent)" />
+          <strong>{fmtNum(selected.size)} éléments sélectionnés</strong>
+          <span>{selBytes !== null ? fmtSize(selBytes) : 'Taille en cours de calcul…'}</span>
+          <div class="mbtns">
+            <button type="button" class="btn" onclick={async () => openMany((await selRows()).map((r) => r.path))}>Ouvrir</button>
+            <button type="button" class="btn" onclick={async () => copyFiles((await selRows()).map((r) => r.path))}>Copier</button>
+            <button
+              type="button"
+              class="btn"
+              onclick={async (e) => {
+                const rows = await selRows();
+                if (current) menu = { row: current, rows, x: e.clientX - 260, y: e.clientY + 12 };
+              }}>Plus…</button
+            >
+          </div>
+          <p class="hint">Glissez la sélection vers l'Explorateur ou un e-mail pour la copier.</p>
+        </aside>
+      {:else if tab.details && current}
         <DetailsPane row={current} onmore={(e) => (menu = { row: current!, x: e.clientX - 260, y: e.clientY + 12 })} />
       {/if}
     </div>
@@ -504,7 +665,7 @@
 </div>
 
 {#if menu}
-  <FileMenu row={menu.row} x={menu.x} y={menu.y} onclose={() => (menu = null)} onrename={(r) => (renaming = r)} />
+  <FileMenu row={menu.row} rows={menu.rows} x={menu.x} y={menu.y} onclose={() => (menu = null)} onrename={(r) => (renaming = r)} ontrashed={() => selected.clear()} />
 {/if}
 {#if renaming}
   {@const r = renaming}
@@ -669,12 +830,40 @@
     border-bottom: 1px solid var(--sep);
     font-size: 13px;
     cursor: default;
+    user-select: none;
   }
   .row:hover {
     background: var(--row-hover);
   }
   .row.on {
     background: var(--accent-soft);
+  }
+  .row.cur {
+    box-shadow: inset 3px 0 0 var(--accent);
+  }
+  .multi {
+    flex: 0 0 300px;
+    padding: 24px 20px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+    text-align: center;
+    font-size: 13px;
+    color: var(--text-3);
+  }
+  .multi strong {
+    color: var(--text);
+    font-size: 15px;
+  }
+  .mbtns {
+    display: flex;
+    gap: 6px;
+    margin-top: 8px;
+  }
+  .multi .hint {
+    margin: 10px 0 0;
+    font-size: 12px;
   }
   .name {
     display: flex;
@@ -722,6 +911,7 @@
     flex-direction: column;
     gap: 8px;
     cursor: default;
+    user-select: none;
   }
   .cell:hover {
     background: var(--surface-2);

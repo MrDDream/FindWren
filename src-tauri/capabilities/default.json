@@ -22,6 +22,7 @@
     "dialog:allow-message",
     "dialog:allow-ask",
     "clipboard-manager:allow-write-text",
-    "opener:default"
+    "opener:default",
+    "drag:default"
   ]
 }

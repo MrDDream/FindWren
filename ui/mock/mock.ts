@@ -251,6 +251,11 @@ mockIPC(
         return [];
       case 'service_state':
         return { mode: 'service', connected: true, installed: true };
+      case 'copy_files':
+      case 'show_properties':
+      case 'shell_menu':
+      case 'plugin:drag|start_drag':
+        return null;
       case 'delete_check': {
         const paths = (a.paths as string[]) ?? [];
         return {

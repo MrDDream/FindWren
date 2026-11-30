@@ -1,4 +1,5 @@
 // Actions sur les fichiers, partagées par toutes les vues.
+import { Channel, invoke } from '@tauri-apps/api/core';
 import { writeText } from '@tauri-apps/plugin-clipboard-manager';
 import { ask, open as openDialog } from '@tauri-apps/plugin-dialog';
 import { api, type BatchReport, type DeleteCheck, type Row } from './api';
@@ -151,5 +152,91 @@ export async function rename(row: Row, name: string): Promise<boolean> {
   } catch (e) {
     fail(e);
     return false;
+  }
+}
+
+/** Ouvre plusieurs fichiers (confirmation au-delà de 10). */
+export async function openMany(paths: string[]) {
+  if (paths.length > 10) {
+    const ok = await ask(`Ouvrir ${paths.length} éléments ?`, { title: 'FindWren', kind: 'warning', okLabel: 'Ouvrir', cancelLabel: 'Annuler' });
+    if (!ok) return;
+  }
+  for (const p of paths) await openFile(p);
+}
+
+/** Copie (ou coupe) des fichiers : ils se collent ensuite dans l'Explorateur, un mail… */
+export async function copyFiles(paths: string[], cut = false) {
+  if (!paths.length) return;
+  try {
+    await api.copyFiles(paths, cut);
+    const what = paths.length === 1 ? `« ${baseName(paths[0])} »` : plural(paths.length, 'élément', 'éléments');
+    store.toast(`${what} ${cut ? 'coupé' : 'copié'}${paths.length > 1 ? 's' : ''} : collez-les où vous voulez`);
+  } catch (e) {
+    fail(e);
+  }
+}
+
+export async function copyPaths(paths: string[]) {
+  if (paths.length === 1) return copyPath(paths[0]);
+  await copyText(paths.join('\r\n'), `${paths.length} chemins copiés`);
+}
+
+export async function showProperties(path: string) {
+  try {
+    await api.showProperties(path);
+  } catch (e) {
+    fail(e);
+  }
+}
+
+/** Menu contextuel de l'Explorateur (« Plus d'options »). */
+export async function shellMenu(paths: string[]) {
+  if (!paths.length) return;
+  try {
+    await api.shellMenu(paths);
+  } catch (e) {
+    fail(e);
+  }
+}
+
+/** Petite image qui accompagne le pointeur pendant un glisser-déposer. */
+function dragImage(count: number): string {
+  const c = document.createElement('canvas');
+  c.width = c.height = 64;
+  const g = c.getContext('2d')!;
+  const accent = getComputedStyle(document.documentElement).getPropertyValue('--accent').trim() || '#2F5BEA';
+  g.fillStyle = '#ffffff';
+  g.strokeStyle = accent;
+  g.lineWidth = 3;
+  g.beginPath();
+  g.roundRect(14, 6, 36, 48, 6);
+  g.fill();
+  g.stroke();
+  if (count > 1) {
+    g.fillStyle = accent;
+    g.beginPath();
+    g.arc(46, 46, 14, 0, Math.PI * 2);
+    g.fill();
+    g.fillStyle = '#ffffff';
+    g.font = 'bold 14px Inter, sans-serif';
+    g.textAlign = 'center';
+    g.textBaseline = 'middle';
+    g.fillText(count > 99 ? '99+' : String(count), 46, 47);
+  }
+  return c.toDataURL('image/png');
+}
+
+/** Fait glisser des fichiers hors de FindWren (vers l'Explorateur, un mail, un autre programme). */
+export async function startDrag(paths: string[]) {
+  if (!paths.length) return;
+  try {
+    await invoke('plugin:drag|start_drag', {
+      item: paths,
+      image: dragImage(paths.length),
+      options: { mode: 'copy' },
+      onEvent: new Channel(),
+    });
+  } catch (e) {
+    fail(e);
   }
 }

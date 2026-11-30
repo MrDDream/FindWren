@@ -338,6 +338,56 @@ pub fn rename_path(app: AppHandle, state: St<'_>, path: String, name: String) ->
     Ok(new_path)
 }
 
+// ---------- Shell Windows ----------
+
+/// Poignée de la fenêtre principale (0 hors Windows).
+fn main_hwnd(app: &AppHandle) -> isize {
+    #[cfg(windows)]
+    {
+        app.get_webview_window("main").and_then(|w| w.hwnd().ok()).map_or(0, |h| h.0 as isize)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = app;
+        0
+    }
+}
+
+/// Exécute `f` sur le thread de la fenêtre (boucle de messages du Shell) et attend son résultat.
+/// Les commandes qui l'utilisent sont asynchrones : elles ne tournent pas elles-mêmes sur ce thread.
+async fn on_main<T: Send + 'static>(
+    app: &AppHandle,
+    f: impl FnOnce(isize) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let hwnd = main_hwnd(app);
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.run_on_main_thread(move || {
+        let _ = tx.send(f(hwnd));
+    })
+    .map_err(|e| e.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || rx.recv().map_err(|e| e.to_string()))
+        .await
+        .map_err(|e| e.to_string())??
+}
+
+/// Copie (ou coupe) des fichiers dans le presse-papiers, comme dans l'Explorateur.
+#[tauri::command]
+pub async fn copy_files(app: AppHandle, paths: Vec<String>, cut: bool) -> Result<(), String> {
+    on_main(&app, move |_| crate::shell::copy_files(&paths, cut)).await
+}
+
+/// Boîte « Propriétés » de Windows.
+#[tauri::command]
+pub async fn show_properties(app: AppHandle, path: String) -> Result<(), String> {
+    on_main(&app, move |hwnd| crate::shell::properties(hwnd, &path)).await
+}
+
+/// Menu contextuel de l'Explorateur, au curseur.
+#[tauri::command]
+pub async fn shell_menu(app: AppHandle, paths: Vec<String>) -> Result<(), String> {
+    on_main(&app, move |hwnd| crate::shell::context_menu(hwnd, &paths)).await
+}
+
 /// Copie l'image dans le presse-papiers.
 #[tauri::command]
 pub async fn copy_image(path: String) -> Result<(), String> {

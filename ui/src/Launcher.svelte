@@ -6,6 +6,7 @@
   import FileIcon from './lib/components/FileIcon.svelte';
   import Icon from './lib/components/Icon.svelte';
   import Logo from './lib/components/Logo.svelte';
+  import Thumb from './lib/components/Thumb.svelte';
   import { ACCENTS, typeStyle } from './lib/filetypes';
   import { fmtDate, fmtSize, prettyDir, splitHighlight } from './lib/format';
 
@@ -302,7 +303,7 @@
     <aside class="preview">
       {#if current?.row}
         {@const r = current.row}
-        <div class="pv" style="background: {typeStyle(r).soft}"><FileIcon row={r} size="large" /></div>
+        <div class="pv" style="background: {typeStyle(r).soft}">{#key r.path}<Thumb row={r} size={256} icon="large" fit="contain" />{/key}</div>
         <strong class="pn">{r.name}</strong>
         {#if r.is_dir}
           <span class="mono pp">{r.path}</span>
@@ -504,6 +505,7 @@
   }
   .pv {
     height: 120px;
+    overflow: hidden;
     border-radius: 12px;
     display: flex;
     align-items: center;

@@ -1,13 +1,16 @@
 <script lang="ts">
-  // Vignette d'image servie par le protocole thumb://, avec repli sur l'icône de fichier.
+  // Vignette servie par le protocole thumb://, avec repli sur l'icône de type de fichier.
   import { convertFileSrc } from '@tauri-apps/api/core';
   import type { Row } from '../api';
   import FileIcon from './FileIcon.svelte';
 
   let { row, size = 320, icon = 'grid', fit = 'cover' }: { row: Row; size?: number; icon?: 'list' | 'grid' | 'large'; fit?: 'cover' | 'contain' } = $props();
-  const thumbable = $derived(!row.is_dir && ['png', 'jpg', 'jpeg', 'jfif', 'gif', 'webp', 'bmp', 'tif', 'tiff', 'ico'].includes(row.ext));
+  // Toute sorte de fichier : sous Windows, le Shell fournit les vignettes des vidéos, PDF,
+  // documents Office… et les icônes des programmes ; sinon on garde l'icône de type.
+  const thumbable = $derived(!row.is_dir);
   let failed = $state(false);
-  const src = $derived(thumbable ? `${convertFileSrc(row.path, 'thumb')}?s=${size}` : '');
+  // La date de modification dans l'URL : une vignette périmée n'est jamais resservie par le cache.
+  const src = $derived(thumbable ? `${convertFileSrc(row.path, 'thumb')}?s=${size}&m=${row.mtime}` : '');
   $effect(() => {
     void src;
     failed = false;

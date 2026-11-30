@@ -83,6 +83,30 @@ export class ResultSet {
     }
   }
 
+  /** Lignes des indices demandés (déjà chargées ou lues par tranches contiguës). */
+  async collect(indices: number[]): Promise<Row[]> {
+    const sorted = [...new Set(indices)].filter((i) => i >= 0 && i < this.total).sort((a, b) => a - b);
+    const out = new Map<number, Row>();
+    const missing: number[] = [];
+    for (const i of sorted) {
+      const page = this.pages.get(Math.floor(i / PAGE));
+      const r = page?.[i % PAGE];
+      if (r) out.set(i, r);
+      else missing.push(i);
+    }
+    // Plages contiguës, lues par 10 000 au plus.
+    let k = 0;
+    while (k < missing.length) {
+      let end = k;
+      while (end + 1 < missing.length && missing[end + 1] === missing[end] + 1 && end - k < 9_999) end++;
+      const start = missing[k];
+      const rows = await api.rows(this.tab, start, end - k + 1);
+      rows.forEach((r, j) => out.set(start + j, r));
+      k = end + 1;
+    }
+    return sorted.map((i) => out.get(i)).filter((r): r is Row => !!r);
+  }
+
   /** Toutes les lignes (jusqu'à `limit`), pour les vues qui ne virtualisent pas. */
   async all(limit = 5000): Promise<Row[]> {
     return api.rows(this.tab, 0, limit);
