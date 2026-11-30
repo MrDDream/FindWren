@@ -129,7 +129,7 @@ mod menu {
             let handled = ACTIVE.with(|a| {
                 a.borrow().as_ref().map(|cm| {
                     let mut res = LRESULT(0);
-                    let ok = unsafe { cm.HandleMenuMsg2(msg, wparam, lparam, Some(&mut res)) }.is_ok();
+                    let ok = unsafe { cm.HandleMenuMsg2(msg, wparam, lparam, Some(&mut res as *mut LRESULT)) }.is_ok();
                     (ok, res)
                 })
             });
