@@ -1,0 +1,734 @@
+<script lang="ts">
+  // Onglet de recherche : filtres, tri par colonne, liste virtualisée ou grille, volet de détails.
+  import { open as openDialog } from '@tauri-apps/plugin-dialog';
+  import { copyPath, openFile, rename, reveal, trash } from '../actions';
+  import { api, type Category, type Row, type SortKey } from '../api';
+  import { matchKeys, store, type Tab } from '../app.svelte';
+  import DetailsPane from '../components/DetailsPane.svelte';
+  import Dropdown from '../components/Dropdown.svelte';
+  import FileIcon from '../components/FileIcon.svelte';
+  import FileMenu from '../components/FileMenu.svelte';
+  import Icon from '../components/Icon.svelte';
+  import Modal from '../components/Modal.svelte';
+  import Thumb from '../components/Thumb.svelte';
+  import { TYPE_GROUPS, typeStyle } from '../filetypes';
+  import { fmtDate, fmtNum, fmtSize, prettyDir, splitHighlight } from '../format';
+  import { ResultSet } from '../results.svelte';
+
+  let { tab }: { tab: Tab } = $props();
+
+  // La vue est recréée pour chaque onglet : l'identifiant initial suffit.
+  // svelte-ignore state_referenced_locally
+  const rs = new ResultSet(tab.id);
+  let sel = $state(0);
+  let input: HTMLInputElement;
+  let scroller = $state<HTMLDivElement>();
+  let scrollTop = $state(0);
+  let viewH = $state(600);
+  let viewW = $state(800);
+  let menu = $state<{ row: Row; x: number; y: number } | null>(null);
+  let renaming = $state<Row | null>(null);
+  let saving = $state(false);
+
+  const rowH = $derived(store.settings?.appearance.density === 'compact' ? 36 : 52);
+
+  // ---------- Recherche ----------
+  let debounceT: ReturnType<typeof setTimeout> | undefined;
+  $effect(() => {
+    const params = {
+      query: tab.query,
+      filters: $state.snapshot(tab.filters),
+      sort: tab.sort,
+      desc: tab.desc,
+    };
+    void store.indexVersion;
+    clearTimeout(debounceT);
+    debounceT = setTimeout(async () => {
+      const keepSel = rs.ready;
+      if (await rs.run(params)) {
+        if (!keepSel) sel = 0;
+        sel = Math.min(sel, Math.max(0, rs.total - 1));
+      }
+    }, 35);
+    return () => clearTimeout(debounceT);
+  });
+
+  // Nouvelle requête : retour en haut de la liste.
+  let lastKey = '';
+  $effect(() => {
+    const key = JSON.stringify([tab.query, tab.filters, tab.sort, tab.desc]);
+    if (key !== lastKey) {
+      lastKey = key;
+      sel = 0;
+      if (scroller) scroller.scrollTop = 0;
+    }
+  });
+
+  $effect(() => {
+    const onFocus = () => {
+      input?.focus();
+      input?.select();
+    };
+    window.addEventListener('findwren:focus-search', onFocus);
+    // Arrivée depuis le nouvel onglet : on garde le curseur en fin de saisie.
+    input?.focus();
+    input?.setSelectionRange(input.value.length, input.value.length);
+    return () => window.removeEventListener('findwren:focus-search', onFocus);
+  });
+
+  const current = $derived((void rs.version, rs.row(sel)));
+
+  // ---------- Virtualisation ----------
+  const gridCols = $derived(Math.max(1, Math.floor((viewW - 28 + 12) / (150 + 12))));
+  const gridRowH = 176;
+  const range = $derived.by(() => {
+    if (tab.view === 'grid') {
+      const first = Math.max(0, Math.floor(scrollTop / gridRowH) - 1);
+      const last = Math.ceil((scrollTop + viewH) / gridRowH) + 1;
+      return { start: first * gridCols, end: Math.min(rs.total, last * gridCols) };
+    }
+    const start = Math.max(0, Math.floor(scrollTop / rowH) - 8);
+    const end = Math.min(rs.total, Math.ceil((scrollTop + viewH) / rowH) + 8);
+    return { start, end };
+  });
+  const indices = $derived(Array.from({ length: Math.max(0, range.end - range.start) }, (_, k) => range.start + k));
+
+  function ensureVisible(i: number) {
+    if (!scroller) return;
+    if (tab.view === 'grid') {
+      const top = Math.floor(i / gridCols) * gridRowH;
+      if (top < scroller.scrollTop) scroller.scrollTop = top;
+      else if (top + gridRowH > scroller.scrollTop + viewH) scroller.scrollTop = top + gridRowH - viewH;
+      return;
+    }
+    const top = i * rowH;
+    if (top < scroller.scrollTop) scroller.scrollTop = top;
+    else if (top + rowH > scroller.scrollTop + viewH - 38) scroller.scrollTop = top + rowH - viewH + 38;
+  }
+
+  function move(delta: number) {
+    if (!rs.total) return;
+    sel = Math.max(0, Math.min(rs.total - 1, sel + delta));
+    ensureVisible(sel);
+  }
+
+  // ---------- Clavier ----------
+  function shortcut(action: string, e: KeyboardEvent) {
+    const s = store.settings?.shortcuts.find((x) => x.action === action);
+    return s ? matchKeys(e, s.keys) : false;
+  }
+
+  function onKey(e: KeyboardEvent) {
+    const step = tab.view === 'grid' ? gridCols : 1;
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      move(step);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      move(-step);
+    } else if (e.key === 'PageDown') {
+      e.preventDefault();
+      move(Math.floor(viewH / rowH) * step);
+    } else if (e.key === 'PageUp') {
+      e.preventDefault();
+      move(-Math.floor(viewH / rowH) * step);
+    } else if (tab.view === 'grid' && e.key === 'ArrowRight' && e.target !== input) {
+      move(1);
+    } else if (tab.view === 'grid' && e.key === 'ArrowLeft' && e.target !== input) {
+      move(-1);
+    } else if (shortcut('reveal', e)) {
+      e.preventDefault();
+      if (current) reveal(current.path);
+    } else if (e.key === 'Enter' && !e.ctrlKey && !e.altKey) {
+      e.preventDefault();
+      if (current) openFile(current.path);
+    } else if (shortcut('copyPath', e)) {
+      e.preventDefault();
+      if (current) copyPath(current.path);
+    } else if (shortcut('toggleDetails', e)) {
+      e.preventDefault();
+      store.update(tab.id, { details: !tab.details });
+    } else if (e.key === 'F2' && current && !current.managed) {
+      e.preventDefault();
+      renaming = current;
+    } else if (e.key === 'Delete' && current && !current.managed && (e.target !== input || !tab.query)) {
+      e.preventDefault();
+      trash([current.path], current.size);
+    }
+  }
+
+  // ---------- Filtres ----------
+  const typeLabel = $derived.by(() => {
+    const groups = TYPE_GROUPS.filter((g) => g.cats.every((c) => tab.filters.types.includes(c)));
+    if (!groups.length) return 'Tous';
+    return groups.length === 1 ? groups[0].label : `${groups.length} types`;
+  });
+
+  function toggleGroup(cats: Category[]) {
+    const on = cats.every((c) => tab.filters.types.includes(c));
+    const types = on ? tab.filters.types.filter((t) => !cats.includes(t)) : [...new Set([...tab.filters.types, ...cats])];
+    store.update(tab.id, { filters: { ...tab.filters, types } });
+  }
+
+  const SIZES = [
+    { id: null, label: 'Toutes' },
+    { id: 'vide', label: 'Vide (0 o)' },
+    { id: 'minuscule', label: 'Minuscule (< 16 Ko)' },
+    { id: 'petite', label: 'Petite (16 Ko – 1 Mo)' },
+    { id: 'moyenne', label: 'Moyenne (1 – 128 Mo)' },
+    { id: 'grande', label: 'Grande (128 Mo – 1 Go)' },
+    { id: 'enorme', label: 'Énorme (1 – 4 Go)' },
+    { id: 'gigantesque', label: 'Gigantesque (> 4 Go)' },
+  ];
+  const DATES = [
+    { id: null, label: 'Toujours' },
+    { id: 'aujourdhui', label: "Aujourd'hui" },
+    { id: 'hier', label: 'Hier' },
+    { id: 'semaine', label: '7 derniers jours' },
+    { id: 'mois', label: '30 derniers jours' },
+    { id: 'cetteannee', label: 'Cette année' },
+  ];
+  const sizeLabel = $derived(SIZES.find((s) => s.id === tab.filters.size)?.label.split(' (')[0] ?? 'Toutes');
+  const dateLabel = $derived(DATES.find((s) => s.id === tab.filters.modified)?.label ?? 'Toujours');
+  const withinLabel = $derived(
+    tab.filters.within ? (store.volumes.find((v) => v.key === tab.filters.within)?.label ?? tab.filters.within) : 'Partout',
+  );
+
+  async function pickFolder(close: () => void) {
+    close();
+    const dir = await openDialog({ directory: true, title: 'Chercher dans…' });
+    if (dir && !Array.isArray(dir)) store.update(tab.id, { filters: { ...tab.filters, within: dir } });
+  }
+
+  function typeCount(cats: Category[]) {
+    return cats.reduce((n, c) => n + (rs.counts[c] ?? 0), 0);
+  }
+
+  // ---------- Tri ----------
+  const HEADS: { key: SortKey; label: string; right?: boolean }[] = [
+    { key: 'name', label: 'Nom' },
+    { key: 'path', label: 'Emplacement' },
+    { key: 'size', label: 'Taille', right: true },
+    { key: 'mtime', label: 'Modifié' },
+  ];
+  function sortBy(k: SortKey) {
+    if (tab.sort === k) store.update(tab.id, { desc: !tab.desc });
+    else store.update(tab.id, { sort: k, desc: k === 'size' || k === 'mtime' });
+  }
+
+  function onContext(e: MouseEvent, i: number, r: Row | undefined) {
+    if (!r) return;
+    e.preventDefault();
+    sel = i;
+    menu = { row: r, x: e.clientX, y: e.clientY };
+  }
+
+  async function saveSearch(label: string) {
+    saving = false;
+    const s = store.settings;
+    if (!s || !label.trim()) return;
+    const next = $state.snapshot(s);
+    next.saved.push({ id: `s${Date.now().toString(36)}`, label: label.trim(), query: tab.query, view: 'search' });
+    await store.saveSettings(next);
+    store.toast('Recherche enregistrée');
+  }
+
+  const footerMsg = $derived(
+    current ? `1 élément sélectionné · ${current.is_dir ? 'dossier' : fmtSize(current.size)}` : 'Aucune sélection',
+  );
+
+  $effect(() => {
+    store.footer = footerMsg;
+  });
+</script>
+
+<!-- svelte-ignore a11y_no_static_element_interactions -->
+<div class="view" onkeydown={onKey}>
+  <main class="main">
+    <div class="search-box">
+      <Icon name="search" size={18} stroke={2} color="var(--text-2)" />
+      <label for="q-{tab.id}" class="sr">Rechercher</label>
+      <input
+        id="q-{tab.id}"
+        bind:this={input}
+        type="search"
+        value={tab.query}
+        oninput={(e) => store.update(tab.id, { query: e.currentTarget.value })}
+        onkeydown={(e) => {
+          if (e.key === 'Enter' && tab.query.trim()) api.recentQueryAdd(tab.query).catch(() => {});
+        }}
+        placeholder="Nom de fichier, extension, chemin…"
+        autocomplete="off"
+        spellcheck="false"
+      />
+      <kbd>Ctrl F</kbd>
+      <button type="button" class="ghost save" disabled={!tab.query.trim()} onclick={() => (saving = true)}>
+        <Icon name="star" size={15} />Enregistrer
+      </button>
+    </div>
+
+    <div class="toolbar">
+      <Dropdown icon="file" label="Type" value={typeLabel} active={tab.filters.types.length > 0}>
+        {#snippet children(close)}
+          {#each TYPE_GROUPS as g (g.id)}
+            {@const on = g.cats.every((c) => tab.filters.types.includes(c))}
+            <button type="button" class="menu-item" role="menuitemcheckbox" aria-checked={on} onclick={() => toggleGroup(g.cats)}>
+              <span class="check" class:on>{#if on}<Icon name="check" size={11} stroke={3.4} color="#fff" />{/if}</span>
+              {g.label}<span class="count">{fmtNum(typeCount(g.cats))}</span>
+            </button>
+          {/each}
+          <div class="menu-sep"></div>
+          <button
+            type="button"
+            class="menu-item"
+            style="color: var(--accent); font-weight: 500"
+            onclick={() => {
+              store.update(tab.id, { filters: { ...tab.filters, types: [] } });
+              close();
+            }}>Réinitialiser</button
+          >
+        {/snippet}
+      </Dropdown>
+      <Dropdown icon="bars" label="Taille" value={sizeLabel} active={!!tab.filters.size} width={240}>
+        {#snippet children(close)}
+          {#each SIZES as s (s.id)}
+            <button
+              type="button"
+              class="menu-item"
+              role="menuitemradio"
+              aria-checked={tab.filters.size === s.id}
+              onclick={() => {
+                store.update(tab.id, { filters: { ...tab.filters, size: s.id } });
+                close();
+              }}
+            >
+              <span class="radio" class:on={tab.filters.size === s.id}></span>{s.label}
+            </button>
+          {/each}
+        {/snippet}
+      </Dropdown>
+      <Dropdown icon="calendar" label="Modifié" value={dateLabel} active={!!tab.filters.modified} width={220}>
+        {#snippet children(close)}
+          {#each DATES as d (d.id)}
+            <button
+              type="button"
+              class="menu-item"
+              role="menuitemradio"
+              aria-checked={tab.filters.modified === d.id}
+              onclick={() => {
+                store.update(tab.id, { filters: { ...tab.filters, modified: d.id } });
+                close();
+              }}
+            >
+              <span class="radio" class:on={tab.filters.modified === d.id}></span>{d.label}
+            </button>
+          {/each}
+        {/snippet}
+      </Dropdown>
+      <Dropdown icon="folder" label="Dans" value={withinLabel} active={!!tab.filters.within} width={260}>
+        {#snippet children(close)}
+          <button
+            type="button"
+            class="menu-item"
+            onclick={() => {
+              store.update(tab.id, { filters: { ...tab.filters, within: null } });
+              close();
+            }}><span class="radio" class:on={!tab.filters.within}></span>Partout</button
+          >
+          {#each store.volumes as v (v.key)}
+            <button
+              type="button"
+              class="menu-item"
+              onclick={() => {
+                store.update(tab.id, { filters: { ...tab.filters, within: v.key } });
+                close();
+              }}><span class="radio" class:on={tab.filters.within === v.key}></span><span class="ellipsis">{v.label}</span></button
+            >
+          {/each}
+          <div class="menu-sep"></div>
+          <button type="button" class="menu-item" onclick={() => pickFolder(close)}><Icon name="folder" size={15} />Choisir un dossier…</button>
+        {/snippet}
+      </Dropdown>
+      <span style="flex: 1"></span>
+      <p class="count">
+        <strong>{fmtNum(rs.total)} {rs.total > 1 ? 'résultats' : 'résultat'}</strong> · {rs.elapsed < 1 ? '< 1' : Math.round(rs.elapsed)} ms
+      </p>
+      <div class="seg" role="group" aria-label="Affichage">
+        <button type="button" aria-pressed={tab.view === 'list'} aria-label="Liste" onclick={() => store.update(tab.id, { view: 'list' })}>
+          <Icon name="list" size={15} stroke={2} />
+        </button>
+        <button type="button" aria-pressed={tab.view === 'grid'} aria-label="Grille" onclick={() => store.update(tab.id, { view: 'grid' })}>
+          <Icon name="grid" size={15} stroke={2} />
+        </button>
+      </div>
+      <button
+        type="button"
+        class="det-btn"
+        class:on={tab.details}
+        aria-pressed={tab.details}
+        aria-label="Volet de détails"
+        title="Volet de détails (Ctrl+D)"
+        onclick={() => store.update(tab.id, { details: !tab.details })}
+      >
+        <Icon name="panel" />
+      </button>
+    </div>
+
+    <div class="body">
+      <section class="results card" aria-label="Résultats">
+        {#if rs.contentUnavailable}
+          <div class="empty">
+            <p class="strong">Recherche dans le contenu désactivée</p>
+            <p>Activez « Indexer le contenu des documents » dans les paramètres pour chercher dans le texte des fichiers.</p>
+            <button type="button" class="btn" onclick={() => store.open('settings', { section: 'index' })}>Ouvrir les paramètres</button>
+          </div>
+        {:else if rs.ready && rs.total === 0}
+          <div class="empty">
+            <p class="strong">Aucun fichier ne correspond</p>
+            <p>Essayez un autre nom ou retirez un filtre.</p>
+          </div>
+        {:else if tab.view === 'list'}
+          <div class="scroll" bind:this={scroller} bind:clientHeight={viewH} bind:clientWidth={viewW} onscroll={(e) => (scrollTop = e.currentTarget.scrollTop)}>
+            <div class="inner" style="min-width: 640px">
+              <div class="head">
+                {#each HEADS as h (h.key)}
+                  <button type="button" class:sorted={tab.sort === h.key} style="justify-content: {h.right ? 'flex-end' : 'flex-start'}" onclick={() => sortBy(h.key)}>
+                    {h.label}<span class="arrow">{tab.sort === h.key ? (tab.desc ? '↓' : '↑') : ''}</span>
+                  </button>
+                {/each}
+              </div>
+              <div style="height: {rs.total * rowH}px; position: relative">
+                {#each indices as i (i)}
+                  {@const r = (void rs.version, rs.row(i))}
+                  <!-- svelte-ignore a11y_click_events_have_key_events -->
+                  <div
+                    class="row"
+                    class:on={i === sel}
+                    style="top: {i * rowH}px; height: {rowH}px"
+                    role="option"
+                    tabindex="-1"
+                    aria-selected={i === sel}
+                    onclick={() => (sel = i)}
+                    ondblclick={() => r && openFile(r.path)}
+                    oncontextmenu={(e) => onContext(e, i, r)}
+                  >
+                    {#if r}
+                      {@const [pre, hit, post] = splitHighlight(r.name, r.hl)}
+                      <span class="name">
+                        <FileIcon row={r} />
+                        <span class="name-txt">
+                          <span class="ellipsis n">{pre}{#if hit}<mark>{hit}</mark>{/if}{post}</span>
+                          {#if rowH > 40}<span class="t">{typeStyle(r).label}</span>{/if}
+                        </span>
+                      </span>
+                      <span class="ellipsis dir" title={r.dir}>{prettyDir(r.dir)}</span>
+                      <span class="mono size">{r.is_dir ? '—' : fmtSize(r.size)}</span>
+                      <span class="dir">{fmtDate(r.mtime)}</span>
+                    {:else}
+                      <span class="ph"></span>
+                    {/if}
+                  </div>
+                {/each}
+              </div>
+            </div>
+          </div>
+        {:else}
+          <div class="scroll" bind:this={scroller} bind:clientHeight={viewH} bind:clientWidth={viewW} onscroll={(e) => (scrollTop = e.currentTarget.scrollTop)}>
+            <div style="height: {Math.ceil(rs.total / gridCols) * gridRowH + 28}px; position: relative">
+              {#each indices as i (i)}
+                {@const r = (void rs.version, rs.row(i))}
+                {@const col = i % gridCols}
+                {@const line = Math.floor(i / gridCols)}
+                <!-- svelte-ignore a11y_click_events_have_key_events -->
+                <div
+                  class="cell"
+                  class:on={i === sel}
+                  role="option"
+                  tabindex="-1"
+                  aria-selected={i === sel}
+                  style="top: {14 + line * gridRowH}px; left: calc(14px + {col} * ((100% - 28px - {(gridCols - 1) * 12}px) / {gridCols} + 12px)); width: calc((100% - 28px - {(gridCols - 1) * 12}px) / {gridCols})"
+                  onclick={() => (sel = i)}
+                  ondblclick={() => r && openFile(r.path)}
+                  oncontextmenu={(e) => onContext(e, i, r)}
+                >
+                  {#if r}
+                    <span class="thumb" style="background: {typeStyle(r).soft}"><Thumb row={r} size={256} /></span>
+                    <span class="ellipsis cname">{r.name}</span>
+                    <span class="cmeta">{r.is_dir ? 'Dossier' : fmtSize(r.size)} · {fmtDate(r.mtime, false)}</span>
+                  {/if}
+                </div>
+              {/each}
+            </div>
+          </div>
+        {/if}
+      </section>
+
+      {#if tab.details && current}
+        <DetailsPane row={current} onmore={(e) => (menu = { row: current!, x: e.clientX - 260, y: e.clientY + 12 })} />
+      {/if}
+    </div>
+  </main>
+</div>
+
+{#if menu}
+  <FileMenu row={menu.row} x={menu.x} y={menu.y} onclose={() => (menu = null)} onrename={(r) => (renaming = r)} />
+{/if}
+{#if renaming}
+  {@const r = renaming}
+  <Modal
+    title="Renommer"
+    value={r.name}
+    confirm="Renommer"
+    onclose={() => (renaming = null)}
+    onsubmit={async (v) => {
+      renaming = null;
+      if (v && v !== r.name) await rename(r, v);
+    }}
+  />
+{/if}
+{#if saving}
+  <Modal title="Nom de la recherche enregistrée" value={tab.query} confirm="Enregistrer" onclose={() => (saving = false)} onsubmit={saveSearch} />
+{/if}
+
+<style>
+  .view {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+  }
+  .main {
+    flex: 1;
+    min-height: 0;
+    padding: 16px 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .save {
+    height: 34px;
+    padding: 0 10px;
+    color: var(--text-4);
+    font-size: 13px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .save:disabled {
+    opacity: 0.45;
+    cursor: default;
+  }
+  .toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+  .count {
+    margin: 0;
+    font-size: 13px;
+    color: var(--text-2);
+    white-space: nowrap;
+  }
+  .count strong {
+    color: var(--text);
+    font-weight: 600;
+  }
+  .det-btn {
+    width: 36px;
+    height: 34px;
+    border: 1px solid var(--border-strong);
+    border-radius: 10px;
+    background: var(--surface);
+    color: var(--text-4);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+  }
+  .det-btn.on {
+    background: var(--accent-soft);
+    color: var(--accent-strong);
+  }
+  .check {
+    flex: none;
+    width: 16px;
+    height: 16px;
+    border-radius: 4px;
+    border: 1.5px solid var(--checkbox);
+    background: var(--surface);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .check.on {
+    border-color: var(--accent);
+    background: var(--accent);
+  }
+  .radio {
+    flex: none;
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    border: 1.5px solid var(--checkbox);
+  }
+  .radio.on {
+    border: 5px solid var(--accent);
+  }
+  .body {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    gap: 12px;
+  }
+  .results {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+  .scroll {
+    flex: 1;
+    min-height: 0;
+    overflow: auto;
+    outline: none;
+  }
+  .head {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    display: grid;
+    grid-template-columns: minmax(0, 2.6fr) minmax(0, 1.8fr) 80px 136px;
+    gap: 14px;
+    padding: 0 16px;
+    border-bottom: 1px solid var(--border);
+    background: var(--surface-2);
+  }
+  .head button {
+    height: 38px;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: var(--text-3);
+    font-size: 12px;
+    font-weight: 600;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    cursor: pointer;
+  }
+  .head button.sorted {
+    color: var(--text);
+  }
+  .arrow {
+    color: var(--accent);
+  }
+  .row {
+    position: absolute;
+    left: 0;
+    right: 0;
+    display: grid;
+    grid-template-columns: minmax(0, 2.6fr) minmax(0, 1.8fr) 80px 136px;
+    gap: 14px;
+    align-items: center;
+    padding: 0 16px;
+    border-bottom: 1px solid var(--sep);
+    font-size: 13px;
+    cursor: default;
+  }
+  .row:hover {
+    background: var(--row-hover);
+  }
+  .row.on {
+    background: var(--accent-soft);
+  }
+  .name {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-width: 0;
+  }
+  .name-txt {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+  }
+  .n {
+    font-weight: 500;
+    font-size: 14px;
+  }
+  .t {
+    font-size: 12px;
+    color: var(--text-3);
+  }
+  .dir {
+    color: var(--text-2);
+    white-space: nowrap;
+  }
+  .size {
+    text-align: right;
+    font-size: 12px;
+    color: var(--text-4);
+  }
+  .ph {
+    grid-column: 1 / -1;
+    height: 12px;
+    width: 40%;
+    border-radius: 6px;
+    background: var(--sep);
+  }
+  .cell {
+    position: absolute;
+    height: 164px;
+    padding: 10px;
+    border: 1.5px solid var(--border);
+    border-radius: 12px;
+    background: var(--surface);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    cursor: default;
+  }
+  .cell:hover {
+    background: var(--surface-2);
+  }
+  .cell.on {
+    border-color: var(--accent);
+  }
+  .thumb {
+    height: 96px;
+    border-radius: 8px;
+    overflow: hidden;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .cname {
+    font-size: 13px;
+    font-weight: 500;
+  }
+  .cmeta {
+    margin-top: -4px;
+    font-size: 12px;
+    color: var(--text-3);
+  }
+  .empty {
+    padding: 56px 16px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 6px;
+    text-align: center;
+    color: var(--text-3);
+    font-size: 13px;
+  }
+  .empty p {
+    margin: 0;
+  }
+  .empty .strong {
+    color: var(--text);
+    font-weight: 600;
+    font-size: 14px;
+  }
+</style>

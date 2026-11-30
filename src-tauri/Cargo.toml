@@ -1,0 +1,37 @@
+[package]
+name = "findwren"
+description = "FindWren — recherche instantanée de fichiers pour Windows"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+default-run = "findwren"
+
+[lib]
+name = "findwren_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+findwren-core = { path = "../crates/findwren-core" }
+anyhow.workspace = true
+log.workspace = true
+parking_lot.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+env_logger = "0.11"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-global-shortcut = "2"
+tauri-plugin-single-instance = "2"
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+tauri-plugin-clipboard-manager = "2"
+trash = "5"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff", "ico"] }
+imagesize = "0.13"
+arboard = { version = "3.4", default-features = false, features = ["image-data"] }
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+percent-encoding = "2"

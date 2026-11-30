@@ -1,0 +1,343 @@
+//! Paramètres de l'utilisateur, enregistrés en JSON.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::exclusions::Exclusion;
+use crate::volumes::{list_drives, DriveKind};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct VolumeConfig {
+    /// `C:`, `\\NAS\docker`, `/home/moi`…
+    pub key: String,
+    pub label: String,
+    pub enabled: bool,
+    /// `fixed`, `removable`, `network`.
+    pub kind: DriveKind,
+    /// Système de fichiers vu à la découverte.
+    pub fs: String,
+    /// Intervalle de réanalyse (minutes) pour les volumes sans journal USN ; 0 = jamais.
+    pub rescan_minutes: u32,
+}
+
+impl Default for VolumeConfig {
+    fn default() -> Self {
+        VolumeConfig {
+            key: String::new(),
+            label: String::new(),
+            enabled: true,
+            kind: DriveKind::Fixed,
+            fs: String::new(),
+            rescan_minutes: 15,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Options {
+    pub start_with_windows: bool,
+    pub include_hidden: bool,
+    pub index_content: bool,
+    pub compute_hashes: bool,
+    /// Fermer la fenêtre la range dans la zone de notification.
+    pub close_to_tray: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options {
+            start_with_windows: true,
+            include_hidden: false,
+            index_content: false,
+            compute_hashes: true,
+            close_to_tray: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Shortcut {
+    pub action: String,
+    pub label: String,
+    /// Combinaison au format Tauri : `Alt+Space`, `CmdOrCtrl+T`…
+    pub keys: String,
+    pub global: bool,
+}
+
+impl Default for Shortcut {
+    fn default() -> Self {
+        Shortcut { action: String::new(), label: String::new(), keys: String::new(), global: false }
+    }
+}
+
+pub fn default_shortcuts() -> Vec<Shortcut> {
+    let s = |action: &str, label: &str, keys: &str, global: bool| Shortcut {
+        action: action.into(),
+        label: label.into(),
+        keys: keys.into(),
+        global,
+    };
+    vec![
+        s("launcher", "Ouvrir la recherche rapide", "Alt+Space", true),
+        s("newTab", "Nouvel onglet", "Ctrl+T", false),
+        s("closeTab", "Fermer l'onglet", "Ctrl+W", false),
+        s("focusSearch", "Aller au champ de recherche", "Ctrl+F", false),
+        s("reveal", "Ouvrir l'emplacement du fichier", "Ctrl+Enter", false),
+        s("copyPath", "Copier le chemin complet", "Ctrl+Shift+C", false),
+        s("toggleDetails", "Afficher ou masquer les détails", "Ctrl+D", false),
+    ]
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Appearance {
+    /// `light`, `dark` ou `system`.
+    pub theme: String,
+    /// Indice de la couleur d'accent (0 Bleu, 1 Sarcelle, 2 Vert, 3 Orange, 4 Violet).
+    pub accent: u8,
+    /// `comfy` ou `compact`.
+    pub density: String,
+}
+
+impl Default for Appearance {
+    fn default() -> Self {
+        Appearance { theme: "light".into(), accent: 0, density: "comfy".into() }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct SavedSearch {
+    pub id: String,
+    pub label: String,
+    pub query: String,
+    /// Vue dédiée : `search`, `captures`, `big`, `dupes`.
+    pub view: String,
+}
+
+impl Default for SavedSearch {
+    fn default() -> Self {
+        SavedSearch { id: String::new(), label: String::new(), query: String::new(), view: "search".into() }
+    }
+}
+
+pub fn default_saved() -> Vec<SavedSearch> {
+    vec![
+        SavedSearch {
+            id: "captures".into(),
+            label: "Captures d'écran".into(),
+            query: "chemin:Captures ext:png;jpg;jpeg;webp;gif;bmp".into(),
+            view: "captures".into(),
+        },
+        SavedSearch {
+            id: "gros".into(),
+            label: "Gros fichiers (> 1 Go)".into(),
+            query: "taille:>1go".into(),
+            view: "big".into(),
+        },
+        SavedSearch {
+            id: "doublons".into(),
+            label: "Doublons probables".into(),
+            query: String::new(),
+            view: "dupes".into(),
+        },
+    ]
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RecentQuery {
+    pub query: String,
+    pub at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RecentFile {
+    pub path: String,
+    pub at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Settings {
+    pub volumes: Vec<VolumeConfig>,
+    pub options: Options,
+    pub exclusions: Vec<Exclusion>,
+    pub shortcuts: Vec<Shortcut>,
+    pub appearance: Appearance,
+    pub saved: Vec<SavedSearch>,
+    /// Onglets ouverts (état opaque géré par l'interface).
+    pub tabs: serde_json::Value,
+    pub recent_queries: Vec<RecentQuery>,
+    pub recent_files: Vec<RecentFile>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            volumes: Vec::new(),
+            options: Options::default(),
+            exclusions: vec![
+                Exclusion::guess(r"C:\Windows\WinSxS"),
+                Exclusion::guess(r"C:\$Recycle.Bin"),
+                Exclusion::guess(r"**\node_modules"),
+                Exclusion::guess(r"**\.git"),
+                Exclusion::guess("*.tmp"),
+            ],
+            shortcuts: default_shortcuts(),
+            appearance: Appearance::default(),
+            saved: default_saved(),
+            tabs: serde_json::Value::Null,
+            recent_queries: Vec::new(),
+            recent_files: Vec::new(),
+        }
+    }
+}
+
+const MAX_RECENT: usize = 30;
+
+impl Settings {
+    /// Ajoute les lecteurs découverts qui ne sont pas encore configurés.
+    pub fn discover_volumes(&mut self) {
+        for d in list_drives() {
+            if self.volumes.iter().any(|v| v.key.eq_ignore_ascii_case(&d.key)) {
+                continue;
+            }
+            let label = if d.label.is_empty() {
+                match d.kind {
+                    DriveKind::Removable => format!("Amovible ({})", d.key),
+                    DriveKind::Network => format!("Réseau ({})", d.key),
+                    _ => format!("Disque local ({})", d.key),
+                }
+            } else if cfg!(windows) {
+                format!("{} ({})", d.label, d.key)
+            } else {
+                d.label.clone()
+            };
+            self.volumes.push(VolumeConfig {
+                key: d.key,
+                label,
+                // Les lecteurs fixes sont indexés d'office ; les clés USB et lecteurs réseau sur demande.
+                enabled: d.kind == DriveKind::Fixed,
+                kind: d.kind,
+                fs: d.fs,
+                rescan_minutes: 15,
+            });
+        }
+    }
+
+    pub fn push_recent_query(&mut self, q: &str, at: i64) {
+        let q = q.trim();
+        if q.is_empty() {
+            return;
+        }
+        self.recent_queries.retain(|r| r.query != q);
+        self.recent_queries.insert(0, RecentQuery { query: q.to_owned(), at });
+        self.recent_queries.truncate(MAX_RECENT);
+    }
+
+    pub fn push_recent_file(&mut self, path: &str, at: i64) {
+        self.recent_files.retain(|r| !r.path.eq_ignore_ascii_case(path));
+        self.recent_files.insert(0, RecentFile { path: path.to_owned(), at });
+        self.recent_files.truncate(MAX_RECENT);
+    }
+
+    pub fn load(path: &Path) -> Settings {
+        let mut s = match std::fs::read(path) {
+            Ok(b) => serde_json::from_slice(&b).unwrap_or_else(|e| {
+                log::warn!("paramètres illisibles ({e}), valeurs par défaut utilisées");
+                Settings::default()
+            }),
+            Err(_) => Settings::default(),
+        };
+        // Ajoute les raccourcis apparus dans une nouvelle version.
+        for d in default_shortcuts() {
+            if !s.shortcuts.iter().any(|x| x.action == d.action) {
+                s.shortcuts.push(d);
+            }
+        }
+        s.discover_volumes();
+        s
+    }
+
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?)?;
+        std::fs::rename(tmp, path)
+    }
+}
+
+/// Dossiers de l'application.
+#[derive(Debug, Clone)]
+pub struct Paths {
+    /// `%APPDATA%\FindWren` : paramètres.
+    pub config: PathBuf,
+    /// `%LOCALAPPDATA%\FindWren` : index, vignettes, empreintes.
+    pub data: PathBuf,
+}
+
+impl Paths {
+    pub fn default_paths() -> Paths {
+        let config = dirs::config_dir().unwrap_or_else(std::env::temp_dir).join("FindWren");
+        let data = dirs::data_local_dir().unwrap_or_else(std::env::temp_dir).join("FindWren");
+        Paths { config, data }
+    }
+
+    pub fn settings_file(&self) -> PathBuf {
+        self.config.join("config.json")
+    }
+    pub fn index_dir(&self) -> PathBuf {
+        self.data.join("index")
+    }
+    pub fn thumbs_dir(&self) -> PathBuf {
+        self.data.join("thumbs")
+    }
+    pub fn hashes_file(&self) -> PathBuf {
+        self.data.join("empreintes.json")
+    }
+    pub fn content_dir(&self) -> PathBuf {
+        self.data.join("contenu")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_match_design() {
+        let s = Settings::default();
+        assert!(s.options.start_with_windows && !s.options.include_hidden);
+        assert!(!s.options.index_content && s.options.compute_hashes);
+        assert_eq!(s.exclusions.len(), 5);
+        assert_eq!(s.shortcuts[0].keys, "Alt+Space");
+        assert_eq!(s.saved.len(), 3);
+    }
+
+    #[test]
+    fn recents_are_deduplicated() {
+        let mut s = Settings::default();
+        s.push_recent_query("rapport", 1);
+        s.push_recent_query("taille:>1go", 2);
+        s.push_recent_query("rapport", 3);
+        assert_eq!(s.recent_queries.len(), 2);
+        assert_eq!(s.recent_queries[0].query, "rapport");
+    }
+
+    #[test]
+    fn roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.json");
+        let mut s = Settings::default();
+        s.appearance.theme = "dark".into();
+        s.save(&p).unwrap();
+        let t = Settings::load(&p);
+        assert_eq!(t.appearance.theme, "dark");
+    }
+}

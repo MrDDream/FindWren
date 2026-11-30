@@ -1,0 +1,28 @@
+[workspace]
+resolver = "2"
+members = ["crates/findwren-core", "src-tauri"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/MrDDream/FindWren"
+
+[workspace.dependencies]
+anyhow = "1"
+log = "0.4"
+parking_lot = "0.12"
+rayon = "1.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "unwind"
+
+[profile.dev.package."*"]
+opt-level = 2
