@@ -58,9 +58,22 @@ impl Host {
         save_settings: SaveSettings,
         emit: Arc<dyn Fn(Event) + Send + Sync>,
     ) -> Arc<Host> {
+        Self::start_with(paths, settings, save_settings, emit, true)
+    }
+
+    /// Comme [`Host::start`] ; `discover` : ajouter d'office les disques présents et à venir.
+    pub fn start_with(
+        paths: Paths,
+        settings: Option<EngineSettings>,
+        save_settings: SaveSettings,
+        emit: Arc<dyn Fn(Event) + Send + Sync>,
+        discover: bool,
+    ) -> Arc<Host> {
         let fresh = settings.is_none();
         let mut settings = settings.unwrap_or_default();
-        settings.discover_volumes();
+        if discover {
+            settings.discover_volumes();
+        }
         let emit2 = emit.clone();
         let engine = Engine::start(
             paths.clone(),
@@ -110,7 +123,9 @@ impl Host {
                 }
             });
         }
-        host.watch_drives();
+        if discover {
+            host.watch_drives();
+        }
         host
     }
 

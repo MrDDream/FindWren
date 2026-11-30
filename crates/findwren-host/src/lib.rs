@@ -51,13 +51,15 @@ mod tests {
         let saved = Arc::new(AtomicUsize::new(0));
         let s2 = saved.clone();
         let bc = Broadcaster::new();
-        let host = Host::start(
+        // Sans découverte des disques : seul le dossier de test est indexé.
+        let host = Host::start_with(
             paths,
             Some(settings),
             Box::new(move |_| {
                 s2.fetch_add(1, Ordering::SeqCst);
             }),
             bc.emitter(),
+            false,
         );
         let name = format!("findwren-test-{}", std::process::id());
         let stop = Arc::new(AtomicBool::new(false));
