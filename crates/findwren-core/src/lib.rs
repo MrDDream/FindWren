@@ -15,6 +15,7 @@ pub mod index;
 pub mod platform;
 pub mod query;
 pub mod search;
+pub mod util;
 pub mod volumes;
 
 pub use categories::{BigCategory, Category};

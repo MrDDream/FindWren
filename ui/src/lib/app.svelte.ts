@@ -84,6 +84,11 @@ class AppStore {
       this.applyAppearance();
     });
     on<string>('open-query', (q) => this.openSearch(q, true));
+    // Disque branché à chaud : la liste des volumes des paramètres a changé.
+    on<Settings>('settings-changed', (s) => {
+      if (this.settings) this.settings.volumes = s.volumes;
+      this.refreshVolumes();
+    });
     matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => this.applyAppearance());
   }
 

@@ -2,6 +2,7 @@
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::OnceLock;
 use std::time::SystemTime;
 
 use parking_lot::Mutex;
@@ -65,26 +66,53 @@ pub struct ScanOptions<'a> {
     pub progress: Option<&'a (dyn Fn(usize) + Sync)>,
 }
 
-/// Analyse `root` et construit la table du volume.
-pub fn scan(root: &Path, info: VolumeInfo, opts: &ScanOptions) -> std::io::Result<VolumeIndex> {
+/// Résultat d'une analyse.
+pub struct ScanOutput {
+    pub index: VolumeIndex,
+    /// Dossiers illisibles (accès refusé, réseau coupé…).
+    pub failed_dirs: usize,
+}
+
+/// Pool dédié aux parcours : leurs lectures bloquantes (disques lents, partages réseau)
+/// ne doivent pas occuper les threads qui servent aux recherches.
+fn walk_pool() -> &'static rayon::ThreadPool {
+    static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(2, 8))
+            .thread_name(|i| format!("findwren-parcours-{i}"))
+            .build()
+            .expect("pool de parcours")
+    })
+}
+
+/// Analyse `root` et construit la table du volume. Échoue si la racine elle-même est illisible.
+pub fn scan(root: &Path, info: VolumeInfo, opts: &ScanOptions) -> std::io::Result<ScanOutput> {
     let meta = std::fs::metadata(root)?;
     if !meta.is_dir() {
         return Err(std::io::Error::other("la racine n'est pas un dossier"));
     }
+    // La racine doit pouvoir être listée : sinon le résultat serait vide et remplacerait un bon index.
+    std::fs::read_dir(root)?;
     let listings: Mutex<Vec<Listing>> = Mutex::new(Vec::new());
     let next_tmp = AtomicU32::new(2); // 1 = racine
     let seen = AtomicUsize::new(0);
+    let failed = AtomicUsize::new(0);
 
-    type Ctx<'s> = (&'s Mutex<Vec<Listing>>, &'s AtomicU32, &'s AtomicUsize, &'s ScanOptions<'s>);
+    type Ctx<'s> = (&'s Mutex<Vec<Listing>>, &'s AtomicU32, &'s AtomicUsize, &'s AtomicUsize, &'s ScanOptions<'s>);
 
     fn visit<'s>(s: &rayon::Scope<'s>, dir: std::path::PathBuf, tmp: u32, ctx: &'s Ctx<'s>) {
-        let (listings, next_tmp, seen, opts) = *ctx;
+        let (listings, next_tmp, seen, failed, opts) = *ctx;
         if opts.cancel.load(Ordering::Relaxed) {
             return;
         }
         let rd = match std::fs::read_dir(&dir) {
             Ok(rd) => rd,
-            Err(_) => return, // accès refusé, dossier disparu…
+            Err(_) => {
+                // Accès refusé, dossier disparu, réseau coupé…
+                failed.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
         };
         let mut entries = Vec::new();
         let mut subdirs = Vec::new();
@@ -128,8 +156,8 @@ pub fn scan(root: &Path, info: VolumeInfo, opts: &ScanOptions) -> std::io::Resul
         }
     }
 
-    let ctx: Ctx = (&listings, &next_tmp, &seen, opts);
-    rayon::scope(|s| visit(s, root.to_path_buf(), 1, &ctx));
+    let ctx: Ctx = (&listings, &next_tmp, &seen, &failed, opts);
+    walk_pool().install(|| rayon::scope(|s| visit(s, root.to_path_buf(), 1, &ctx)));
     if opts.cancel.load(Ordering::Relaxed) {
         return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "analyse annulée"));
     }
@@ -152,14 +180,14 @@ pub fn scan(root: &Path, info: VolumeInfo, opts: &ScanOptions) -> std::io::Resul
             }
         }
     }
-    Ok(v)
+    Ok(ScanOutput { index: v, failed_dirs: failed.into_inner() })
 }
 
 /// Raccourci pour les tests et les outils.
 pub fn scan_simple(root: &Path, key: &str) -> std::io::Result<VolumeIndex> {
     let ex = Exclusions::default();
     let cancel = AtomicBool::new(false);
-    scan(
+    Ok(scan(
         root,
         VolumeInfo {
             key: key.to_owned(),
@@ -170,7 +198,8 @@ pub fn scan_simple(root: &Path, key: &str) -> std::io::Result<VolumeIndex> {
             scanned_at: chrono::Utc::now().timestamp(),
         },
         &ScanOptions { exclusions: &ex, cancel: &cancel, progress: None },
-    )
+    )?
+    .index)
 }
 
 #[cfg(test)]
@@ -200,7 +229,9 @@ mod tests {
             next_usn: 0,
             scanned_at: 0,
         };
-        let v = scan(r, info, &ScanOptions { exclusions: &ex, cancel: &cancel, progress: None }).unwrap();
+        let out = scan(r, info, &ScanOptions { exclusions: &ex, cancel: &cancel, progress: None }).unwrap();
+        assert_eq!(out.failed_dirs, 0);
+        let v = out.index;
         let names: Vec<&str> = (1..v.slots() as u32).map(|i| v.name(i)).collect();
         assert!(names.contains(&"rapport.pdf"));
         assert!(names.contains(&"notes.md"));
@@ -214,5 +245,11 @@ mod tests {
         if cfg!(not(windows)) {
             assert!(v.flags(hidden) & flag::HIDDEN != 0);
         }
+    }
+
+    #[test]
+    fn missing_root_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(scan_simple(&dir.path().join("absent"), "x").is_err());
     }
 }

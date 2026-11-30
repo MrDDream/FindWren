@@ -4,8 +4,10 @@
 //! - Mode « Contenu (empreinte) » : mêmes tailles (index, sans E/S) → empreinte partielle
 //!   (xxh3 du début et de la fin) → empreinte complète (BLAKE3). Les empreintes complètes
 //!   sont mises en cache par (chemin, taille, date de modification).
+//! - Les liens physiques d'un même fichier ne sont jamais des doublons : supprimer l'un
+//!   ne libère aucune place.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -51,14 +53,20 @@ impl DupGroup {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 struct CacheEntry {
     size: u64,
     mtime: i64,
-    hash: String,
+    /// Empreinte partielle (xxh3 du début et de la fin).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    partial: Option<u64>,
+    /// Empreinte complète (BLAKE3, hexadécimal). `hash` dans les anciennes versions.
+    #[serde(alias = "hash", skip_serializing_if = "Option::is_none")]
+    full: Option<String>,
 }
 
-/// Cache des empreintes complètes.
+/// Cache des empreintes, une entrée par fichier.
 #[derive(Debug, Default)]
 pub struct HashCache {
     map: HashMap<String, CacheEntry>,
@@ -67,30 +75,83 @@ pub struct HashCache {
 
 impl HashCache {
     pub fn load(path: &Path) -> Self {
-        let map = std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        HashCache { map, dirty: false }
+        let mut map: HashMap<String, CacheEntry> =
+            std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        // Anciennes clés « p:<chemin> » des empreintes partielles : abandonnées.
+        let before = map.len();
+        map.retain(|k, _| !k.starts_with("p:"));
+        HashCache { dirty: map.len() != before, map }
     }
 
     pub fn save(&mut self, path: &Path) -> std::io::Result<()> {
         if !self.dirty {
             return Ok(());
         }
-        if let Some(d) = path.parent() {
-            std::fs::create_dir_all(d)?;
-        }
-        std::fs::write(path, serde_json::to_vec(&self.map).map_err(std::io::Error::other)?)?;
+        crate::util::write_atomic(path, &serde_json::to_vec(&self.map).map_err(std::io::Error::other)?)?;
         self.dirty = false;
         Ok(())
     }
 
-    fn get(&self, path: &str, size: u64, mtime: i64) -> Option<String> {
-        self.map.get(path).filter(|e| e.size == size && e.mtime == mtime).map(|e| e.hash.clone())
+    pub fn len(&self) -> usize {
+        self.map.len()
     }
 
-    fn put(&mut self, path: &str, size: u64, mtime: i64, hash: String) {
-        self.map.insert(path.to_owned(), CacheEntry { size, mtime, hash });
-        self.dirty = true;
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
     }
+
+    fn entry(&self, path: &str, size: u64, mtime: i64) -> Option<&CacheEntry> {
+        self.map.get(path).filter(|e| e.size == size && e.mtime == mtime)
+    }
+
+    fn slot(&mut self, path: &str, size: u64, mtime: i64) -> &mut CacheEntry {
+        self.dirty = true;
+        let e = self.map.entry(path.to_owned()).or_default();
+        if e.size != size || e.mtime != mtime {
+            *e = CacheEntry { size, mtime, ..Default::default() };
+        }
+        e
+    }
+
+    fn partial(&self, path: &str, size: u64, mtime: i64) -> Option<u64> {
+        self.entry(path, size, mtime)?.partial
+    }
+
+    fn full(&self, path: &str, size: u64, mtime: i64) -> Option<String> {
+        self.entry(path, size, mtime)?.full.clone()
+    }
+
+    fn put_partial(&mut self, path: &str, size: u64, mtime: i64, h: u64) {
+        self.slot(path, size, mtime).partial = Some(h);
+    }
+
+    fn put_full(&mut self, path: &str, size: u64, mtime: i64, h: String) {
+        self.slot(path, size, mtime).full = Some(h);
+    }
+
+    /// Oublie les fichiers qui ne sont plus dans l'index.
+    pub fn purge(&mut self, index: &Index) -> usize {
+        let before = self.map.len();
+        self.map.retain(|p, _| index.resolve_path(p).is_some());
+        let removed = before - self.map.len();
+        if removed > 0 {
+            self.dirty = true;
+        }
+        removed
+    }
+}
+
+/// Identifiant physique d'un fichier (pour reconnaître les liens physiques hors NTFS indexé).
+#[cfg(unix)]
+fn file_identity(path: &str) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(path).ok()?;
+    (m.nlink() > 1).then(|| (m.dev(), m.ino()))
+}
+
+#[cfg(not(unix))]
+fn file_identity(_path: &str) -> Option<(u64, u64)> {
+    None
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -181,6 +242,9 @@ pub fn find_duplicates(
     // 1. Candidats : fichiers non vides, filtrés comme une recherche (exclusions, fichiers cachés).
     let cands: Vec<Cand> = {
         let idx = index.read();
+        if opts.mode == DupMode::Hash {
+            cache.lock().purge(&idx);
+        }
         let q = Query {
             kind: Kind::Files,
             size: Some(Range { min: opts.min_size.max(1), max: u64::MAX }),
@@ -189,14 +253,26 @@ pub fn find_duplicates(
         let c = Compiled::new(&q, &idx);
         let so = SearchOptions { sort: SortKey::Size, desc: true, include_hidden: opts.include_hidden };
         let res = search(&idx, &c, &so, cancel)?;
+        // Un seul représentant par fichier physique : les autres liens physiques (même
+        // numéro MFT sur le même volume) ne sont pas des copies.
+        let mut seen: HashSet<(u16, u64)> = HashSet::new();
+        let refs: Vec<EntryRef> = res
+            .refs
+            .iter()
+            .copied()
+            .filter(|r| match idx.get(*r) {
+                Some((v, i)) if v.frn(i) != 0 => seen.insert((r.vol(), v.frn(i))),
+                Some(_) => true,
+                None => false,
+            })
+            .collect();
         // Seules les tailles partagées par au moins deux fichiers nous intéressent.
         let mut by_size: HashMap<u64, u32> = HashMap::new();
-        for r in &res.refs {
+        for r in &refs {
             let (v, i) = idx.get(*r)?;
             *by_size.entry(v.size(i)).or_default() += 1;
         }
-        res.refs
-            .iter()
+        refs.iter()
             .filter_map(|r| {
                 let (v, i) = idx.get(*r)?;
                 (by_size.get(&v.size(i)).copied().unwrap_or(0) > 1).then(|| Cand {
@@ -237,7 +313,15 @@ pub fn find_duplicates(
                 }
                 !cancel.load(Ordering::Relaxed)
             };
-            let size_groups: Vec<Vec<&Cand>> = by_size.into_values().filter(|g| g.len() > 1).collect();
+            let size_groups: Vec<Vec<&Cand>> = by_size
+                .into_values()
+                .map(|g| {
+                    // Hors NTFS indexé : liens physiques reconnus par leur identité système.
+                    let mut ids = HashSet::new();
+                    g.into_iter().filter(|c| file_identity(&c.path).is_none_or(|id| ids.insert(id))).collect::<Vec<_>>()
+                })
+                .filter(|g| g.len() > 1)
+                .collect();
             // 2. Empreinte partielle (peu de threads : les disques n'aiment pas les lectures concurrentes).
             let pool = rayon::ThreadPoolBuilder::new()
                 .num_threads(2)
@@ -255,12 +339,10 @@ pub fn find_duplicates(
                         for c in g {
                             // Les empreintes partielles sont aussi mémorisées : relancer l'analyse
                             // ne relit pas tout le disque.
-                            let key = format!("p:{}", c.path);
-                            let cached =
-                                cache.lock().get(&key, c.size, c.mtime).and_then(|h| u64::from_str_radix(&h, 16).ok());
+                            let cached = cache.lock().partial(&c.path, c.size, c.mtime);
                             let h = cached.or_else(|| {
                                 let h = partial_hash(&c.path, c.size)?;
-                                cache.lock().put(&key, c.size, c.mtime, format!("{h:016x}"));
+                                cache.lock().put_partial(&c.path, c.size, c.mtime, h);
                                 Some(h)
                             });
                             if let Some(h) = h {
@@ -280,13 +362,13 @@ pub fn find_duplicates(
                                 if !wait() {
                                     return Vec::new();
                                 }
-                                let cached = cache.lock().get(&c.path, c.size, c.mtime);
+                                let cached = cache.lock().full(&c.path, c.size, c.mtime);
                                 let h = match cached {
                                     Some(h) => Some(h),
                                     None => {
                                         let h = full_hash(&c.path, cancel);
                                         if let Some(h) = &h {
-                                            cache.lock().put(&c.path, c.size, c.mtime, h.clone());
+                                            cache.lock().put_full(&c.path, c.size, c.mtime, h.clone());
                                         }
                                         h
                                     }
@@ -364,5 +446,42 @@ mod tests {
         let g = find_duplicates(&idx, &opts, &cache, &cancel, &|| false, &|_, _| {}).unwrap();
         let names: Vec<&str> = g.iter().map(|g| g.name.as_str()).collect();
         assert!(names.contains(&"film.mkv") && names.contains(&"note.txt"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hard_links_are_not_duplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        let data: Vec<u8> = (0..200_000u32).map(|i| (i % 13) as u8).collect();
+        std::fs::write(r.join("original.bin"), &data).unwrap();
+        std::fs::hard_link(r.join("original.bin"), r.join("lien.bin")).unwrap();
+        let mut idx = Index::new();
+        idx.put_volume(scan_simple(r, "test").unwrap());
+        let idx = RwLock::new(idx);
+        let cache = Mutex::new(HashCache::default());
+        let g = find_duplicates(&idx, &DupOptions::default(), &cache, &AtomicBool::new(false), &|| false, &|_, _| {})
+            .unwrap();
+        assert!(g.is_empty(), "{g:?}");
+        // Une vraie copie, elle, est un doublon.
+        std::fs::write(r.join("copie.bin"), &data).unwrap();
+        idx.write().put_volume(scan_simple(r, "test").unwrap());
+        let g = find_duplicates(&idx, &DupOptions::default(), &cache, &AtomicBool::new(false), &|| false, &|_, _| {})
+            .unwrap();
+        assert_eq!(g.len(), 1);
+        assert_eq!(g[0].copies.len(), 2);
+    }
+
+    #[test]
+    fn cache_keeps_one_entry_per_file() {
+        let mut c = HashCache::default();
+        c.put_partial("/a", 10, 1, 42);
+        c.put_full("/a", 10, 1, "abc".into());
+        assert_eq!(c.len(), 1);
+        assert_eq!(c.partial("/a", 10, 1), Some(42));
+        // Fichier modifié : l'ancienne empreinte ne vaut plus.
+        assert_eq!(c.full("/a", 11, 1), None);
+        c.put_partial("/a", 11, 1, 7);
+        assert_eq!(c.full("/a", 11, 1), None);
     }
 }

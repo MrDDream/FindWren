@@ -44,6 +44,10 @@ pub struct Options {
     pub compute_hashes: bool,
     /// Fermer la fenêtre la range dans la zone de notification.
     pub close_to_tray: bool,
+    /// Indexer d'office les disques branchés après coup (clés USB, disques externes).
+    pub index_new_drives: bool,
+    /// Autoriser corbeille, déplacement et renommage dans les dossiers de Windows et des programmes.
+    pub allow_system_changes: bool,
 }
 
 impl Default for Options {
@@ -54,11 +58,13 @@ impl Default for Options {
             index_content: false,
             compute_hashes: true,
             close_to_tray: true,
+            index_new_drives: true,
+            allow_system_changes: false,
         }
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Shortcut {
     pub action: String,
@@ -66,12 +72,6 @@ pub struct Shortcut {
     /// Combinaison au format Tauri : `Alt+Space`, `CmdOrCtrl+T`…
     pub keys: String,
     pub global: bool,
-}
-
-impl Default for Shortcut {
-    fn default() -> Self {
-        Shortcut { action: String::new(), label: String::new(), keys: String::new(), global: false }
-    }
 }
 
 pub fn default_shortcuts() -> Vec<Shortcut> {
@@ -160,9 +160,15 @@ pub struct RecentFile {
     pub at: i64,
 }
 
+/// Version du format des paramètres (migrations dans [`Settings::load`]).
+pub const SETTINGS_VERSION: u32 = 2;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Settings {
+    /// Absent des anciens fichiers : vaut alors 0, ce qui déclenche les migrations.
+    #[serde(default)]
+    pub version: u32,
     pub volumes: Vec<VolumeConfig>,
     pub options: Options,
     pub exclusions: Vec<Exclusion>,
@@ -178,11 +184,12 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
+            version: SETTINGS_VERSION,
             volumes: Vec::new(),
             options: Options::default(),
             exclusions: vec![
                 Exclusion::guess(r"C:\Windows\WinSxS"),
-                Exclusion::guess(r"C:\$Recycle.Bin"),
+                Exclusion::guess(r"**\$Recycle.Bin"),
                 Exclusion::guess(r"**\node_modules"),
                 Exclusion::guess(r"**\.git"),
                 Exclusion::guess("*.tmp"),
@@ -200,8 +207,10 @@ impl Default for Settings {
 const MAX_RECENT: usize = 30;
 
 impl Settings {
-    /// Ajoute les lecteurs découverts qui ne sont pas encore configurés.
-    pub fn discover_volumes(&mut self) {
+    /// Ajoute les lecteurs découverts qui ne sont pas encore configurés ; renvoie leurs clés.
+    pub fn discover_volumes(&mut self) -> Vec<String> {
+        let mut added = Vec::new();
+        let first_run = self.volumes.is_empty();
         for d in list_drives() {
             if self.volumes.iter().any(|v| v.key.eq_ignore_ascii_case(&d.key)) {
                 continue;
@@ -217,16 +226,30 @@ impl Settings {
             } else {
                 d.label.clone()
             };
-            self.volumes.push(VolumeConfig {
-                key: d.key,
-                label,
-                // Les lecteurs fixes sont indexés d'office ; les clés USB et lecteurs réseau sur demande.
-                enabled: d.kind == DriveKind::Fixed,
-                kind: d.kind,
-                fs: d.fs,
-                rescan_minutes: 15,
-            });
+            // Au premier lancement, seuls les disques fixes sont indexés d'office ; ensuite, les disques
+            // branchés après coup le sont aussi si l'option est active. Les lecteurs réseau, sur demande.
+            let enabled = match d.kind {
+                DriveKind::Fixed => true,
+                DriveKind::Removable => !first_run && self.options.index_new_drives,
+                _ => false,
+            };
+            added.push(d.key.clone());
+            self.volumes.push(VolumeConfig { key: d.key, label, enabled, kind: d.kind, fs: d.fs, rescan_minutes: 15 });
         }
+        added
+    }
+
+    /// Met à niveau des paramètres enregistrés par une version précédente.
+    fn migrate(&mut self) {
+        if self.version < 2 {
+            // La corbeille existe sur chaque disque, pas seulement sur C:.
+            for e in &mut self.exclusions {
+                if e.value.eq_ignore_ascii_case(r"C:\$Recycle.Bin") {
+                    *e = Exclusion::guess(r"**\$Recycle.Bin");
+                }
+            }
+        }
+        self.version = SETTINGS_VERSION;
     }
 
     pub fn push_recent_query(&mut self, q: &str, at: i64) {
@@ -253,6 +276,7 @@ impl Settings {
             }),
             Err(_) => Settings::default(),
         };
+        s.migrate();
         // Ajoute les raccourcis apparus dans une nouvelle version.
         for d in default_shortcuts() {
             if !s.shortcuts.iter().any(|x| x.action == d.action) {
@@ -264,12 +288,7 @@ impl Settings {
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?)?;
-        std::fs::rename(tmp, path)
+        crate::util::write_atomic(path, &serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?)
     }
 }
 
@@ -328,6 +347,18 @@ mod tests {
         s.push_recent_query("rapport", 3);
         assert_eq!(s.recent_queries.len(), 2);
         assert_eq!(s.recent_queries[0].query, "rapport");
+    }
+
+    #[test]
+    fn migrates_recycle_bin_exclusion() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.json");
+        std::fs::write(&p, r#"{"exclusions":[{"kind":"folder","value":"C:\\$Recycle.Bin"}]}"#).unwrap();
+        let s = Settings::load(&p);
+        assert_eq!(s.version, SETTINGS_VERSION);
+        assert_eq!(s.exclusions[0].value, r"**\$Recycle.Bin");
+        let ex = crate::exclusions::Exclusions::new(&s.exclusions);
+        assert!(ex.covers(r"D:\$Recycle.Bin\S-1-5\$R1.txt"));
     }
 
     #[test]

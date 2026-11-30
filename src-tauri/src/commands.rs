@@ -101,7 +101,7 @@ pub fn settings_set(app: AppHandle, state: St<'_>, mut settings: Settings) -> Re
     state.save_settings();
 
     if old.volumes != settings.volumes || old.exclusions != settings.exclusions {
-        state.engine.configure(&settings);
+        state.engine.configure_async(&settings);
     }
     if old.shortcuts != settings.shortcuts {
         shortcuts::register(&app, &settings);

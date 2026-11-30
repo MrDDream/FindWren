@@ -214,10 +214,15 @@ impl Now {
         Now(chrono::Utc::now().timestamp())
     }
 
-    fn local_midnight(&self) -> i64 {
-        let dt = Local.timestamp_opt(self.0, 0).single().unwrap_or_else(Local::now);
-        let d = dt.date_naive();
-        local_ts(d)
+    fn local_date(&self) -> NaiveDate {
+        Local.timestamp_opt(self.0, 0).single().unwrap_or_else(Local::now).date_naive()
+    }
+
+    /// Minuit (heure locale) il y a `days` jours. Calculé sur le calendrier et non en retranchant
+    /// des tranches de 24 h, pour rester exact autour des changements d'heure.
+    fn midnight_days_ago(&self, days: u64) -> i64 {
+        let d = self.local_date();
+        local_ts(d.checked_sub_days(chrono::Days::new(days)).unwrap_or(d))
     }
 }
 
@@ -228,17 +233,17 @@ fn local_ts(d: NaiveDate) -> i64 {
 
 /// Plages de dates prédéfinies.
 pub fn time_preset(name: &str, now: Now) -> Option<Range<i64>> {
-    const DAY: i64 = 86_400;
-    let today = now.local_midnight();
+    let today = now.midnight_days_ago(0);
+    let ago = |n| now.midnight_days_ago(n);
     let r = |min, max| Some(Range { min, max });
     match fold_accents(name).replace(['-', '_', ' ', '\''], "").as_str() {
         "aujourdhui" | "today" => r(today, i64::MAX),
-        "hier" | "yesterday" => r(today - DAY, today - 1),
-        "semaine" | "7j" | "week" | "lastweek" => r(today - 6 * DAY, i64::MAX),
-        "mois" | "30j" | "month" | "lastmonth" => r(today - 29 * DAY, i64::MAX),
-        "annee" | "an" | "365j" | "year" | "lastyear" => r(today - 364 * DAY, i64::MAX),
+        "hier" | "yesterday" => r(ago(1), today - 1),
+        "semaine" | "7j" | "week" | "lastweek" => r(ago(6), i64::MAX),
+        "mois" | "30j" | "month" | "lastmonth" => r(ago(29), i64::MAX),
+        "annee" | "an" | "365j" | "year" | "lastyear" => r(ago(364), i64::MAX),
         "cetteannee" | "thisyear" => {
-            let y = Local.timestamp_opt(now.0, 0).single()?.year();
+            let y = now.local_date().year();
             r(local_ts(NaiveDate::from_ymd_opt(y, 1, 1)?), i64::MAX)
         }
         _ => None,
@@ -548,7 +553,7 @@ mod tests {
 
     #[test]
     fn dates() {
-        let today = NOW.local_midnight();
+        let today = NOW.midnight_days_ago(0);
         let q = parse("modif:aujourdhui", NOW);
         assert_eq!(q.mtime, Some(Range { min: today, max: i64::MAX }));
         let q = parse("modif:semaine", NOW);

@@ -77,21 +77,35 @@ impl ContentIndex {
         self.state.lock().len()
     }
 
-    /// Met l'index à jour à partir de la liste (chemin, date de modification) des fichiers candidats.
-    /// Renvoie le nombre de documents (ré)indexés.
+    /// Met l'index à jour à partir de la liste (chemin, date de modification, taille) des fichiers
+    /// candidats. Les documents absents de la liste sont retirés, sauf ceux situés sous `keep`
+    /// (racines en minuscules des volumes momentanément absents). Renvoie le nombre de documents (ré)indexés.
     pub fn update(
         &self,
         files: Vec<(String, i64, u64)>,
+        keep: &[String],
         cancel: &AtomicBool,
         progress: &(dyn Fn(usize, usize) + Sync),
     ) -> anyhow::Result<usize> {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(0);
+        }
         let wanted: HashSet<String> = files.iter().map(|(p, _, _)| to_lower_same_len(p)).collect();
         let mut writer = self.writer.lock();
-        // Documents disparus.
-        let gone: Vec<String> = self.state.lock().keys().filter(|k| !wanted.contains(*k)).cloned().collect();
-        for g in &gone {
-            writer.delete_term(Term::from_field_text(self.f_path, g));
-            self.state.lock().remove(g);
+        // Documents disparus. Une liste vide vient d'une recherche interrompue ou d'un index pas encore
+        // prêt : on ne purge rien plutôt que de tout effacer.
+        if !wanted.is_empty() {
+            let gone: Vec<String> = self
+                .state
+                .lock()
+                .keys()
+                .filter(|k| !wanted.contains(*k) && !keep.iter().any(|r| k.starts_with(r.as_str())))
+                .cloned()
+                .collect();
+            for g in &gone {
+                writer.delete_term(Term::from_field_text(self.f_path, g));
+                self.state.lock().remove(g);
+            }
         }
         let todo: Vec<&(String, i64, u64)> = files
             .iter()
@@ -124,7 +138,7 @@ impl ContentIndex {
 
     fn save_state(&self) {
         if let Ok(b) = serde_json::to_vec(&*self.state.lock()) {
-            let _ = std::fs::write(&self.state_file, b);
+            let _ = crate::util::write_atomic(&self.state_file, &b);
         }
     }
 
@@ -192,7 +206,7 @@ fn read_text(path: &Path) -> Option<String> {
     f.by_ref().take(MAX_TEXT_BYTES as u64).read_to_end(&mut buf).ok()?;
     // UTF-16 avec BOM (fréquent sous Windows).
     if buf.len() >= 2 && buf[0] == 0xFF && buf[1] == 0xFE {
-        let units: Vec<u16> = buf[2..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let units: Vec<u16> = buf[2..].as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
         return Some(String::from_utf16_lossy(&units));
     }
     Some(String::from_utf8_lossy(&buf).into_owned())
@@ -279,9 +293,9 @@ mod tests {
         let ci = ContentIndex::open(&dir.path().join("idx")).unwrap();
         let files = vec![(a.to_string_lossy().into_owned(), 1, 10), (b.to_string_lossy().into_owned(), 1, 10)];
         let cancel = AtomicBool::new(false);
-        assert_eq!(ci.update(files.clone(), &cancel, &|_, _| {}).unwrap(), 2);
+        assert_eq!(ci.update(files.clone(), &[], &cancel, &|_, _| {}).unwrap(), 2);
         // Rien à refaire la seconde fois.
-        assert_eq!(ci.update(files, &cancel, &|_, _| {}).unwrap(), 0);
+        assert_eq!(ci.update(files, &[], &cancel, &|_, _| {}).unwrap(), 0);
         let hits = ci.search("previsionnel", 10).unwrap();
         assert_eq!(hits.len(), 1);
         assert!(hits.iter().next().unwrap().ends_with("compte-rendu.md"));

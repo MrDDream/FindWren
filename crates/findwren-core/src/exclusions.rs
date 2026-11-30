@@ -87,7 +87,7 @@ impl Exclusions {
             return false;
         }
         let p = normalize(path);
-        if self.folders.iter().any(|f| *f == p) {
+        if self.folders.contains(&p) {
             return true;
         }
         self.globs.as_ref().is_some_and(|g| g.is_match(&p))
@@ -115,17 +115,25 @@ impl Exclusions {
         g.is_match(&p)
     }
 
-    /// Recalcule le drapeau `EXCLUDED` de toutes les entrées d'un volume.
-    pub fn apply(&self, v: &mut VolumeIndex) -> usize {
+    /// Calcule, sans modifier le volume, quelles entrées sont exclues (à faire sous verrou de lecture).
+    pub fn marks(&self, v: &VolumeIndex) -> Vec<bool> {
         let n = v.slots() as u32;
-        let marks: Vec<bool> = if self.is_empty() {
-            vec![false; n as usize]
-        } else {
-            let vr: &VolumeIndex = v;
-            (0..n).into_par_iter().with_min_len(4096).map(|i| !vr.is_deleted(i) && self.matches(&vr.path(i))).collect()
-        };
+        if self.is_empty() {
+            return vec![false; n as usize];
+        }
+        (0..n).into_par_iter().with_min_len(4096).map(|i| !v.is_deleted(i) && self.matches(&v.path(i))).collect()
+    }
+
+    /// Applique des marques calculées par [`Exclusions::marks`] ; les entrées ajoutées depuis
+    /// (au-delà de `marks`) sont évaluées ici. Renvoie le nombre d'entrées exclues.
+    pub fn apply_marks(&self, v: &mut VolumeIndex, marks: &[bool]) -> usize {
+        let n = v.slots();
         let mut count = 0;
-        for (i, m) in marks.into_iter().enumerate() {
+        for i in 0..n {
+            let m = match marks.get(i) {
+                Some(&m) => m,
+                None => !self.is_empty() && !v.is_deleted(i as u32) && self.matches(&v.path(i as u32)),
+            };
             let f = v.flags(i as u32);
             let nf = if m { f | flag::EXCLUDED } else { f & !flag::EXCLUDED };
             if nf != f {
@@ -134,6 +142,12 @@ impl Exclusions {
             count += m as usize;
         }
         count
+    }
+
+    /// Recalcule le drapeau `EXCLUDED` de toutes les entrées d'un volume.
+    pub fn apply(&self, v: &mut VolumeIndex) -> usize {
+        let marks = self.marks(v);
+        self.apply_marks(v, &marks)
     }
 }
 

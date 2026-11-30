@@ -9,8 +9,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, HANDLE};
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, ReadFile, SetFilePointerEx, FILE_BEGIN, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, OPEN_EXISTING,
+    CreateFileW, FileIdType, GetFinalPathNameByHandleW, OpenFileById, ReadFile, SetFilePointerEx, FILE_BEGIN,
+    FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_DESCRIPTOR, FILE_ID_DESCRIPTOR_0,
+    FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    GETFINALPATHNAMEBYHANDLE_FLAGS, OPEN_EXISTING, VOLUME_NAME_DOS,
 };
 use windows::Win32::System::IO::DeviceIoControl;
 
@@ -160,6 +162,56 @@ impl Volume {
         Ok(got as usize)
     }
 
+    /// Chemin actuel d'un fichier désigné par son numéro MFT complet (avec numéro de séquence),
+    /// sans la racine du volume : `Users\moi\Documents`. `None` s'il n'existe plus.
+    pub fn path_of_id(&self, frn_raw: u64) -> Option<String> {
+        let desc = FILE_ID_DESCRIPTOR {
+            dwSize: std::mem::size_of::<FILE_ID_DESCRIPTOR>() as u32,
+            Type: FileIdType,
+            Anonymous: FILE_ID_DESCRIPTOR_0 { FileId: frn_raw as i64 },
+        };
+        let h = unsafe {
+            OpenFileById(
+                self.h,
+                &desc,
+                FILE_READ_ATTRIBUTES.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                None,
+                FILE_FLAG_BACKUP_SEMANTICS,
+            )
+            .ok()?
+        };
+        let mut buf = vec![0u16; 1024];
+        let mut n = unsafe {
+            GetFinalPathNameByHandleW(
+                h,
+                &mut buf,
+                GETFINALPATHNAMEBYHANDLE_FLAGS(FILE_NAME_NORMALIZED.0 | VOLUME_NAME_DOS.0),
+            )
+        } as usize;
+        if n > buf.len() {
+            buf.resize(n + 1, 0);
+            n = unsafe {
+                GetFinalPathNameByHandleW(
+                    h,
+                    &mut buf,
+                    GETFINALPATHNAMEBYHANDLE_FLAGS(FILE_NAME_NORMALIZED.0 | VOLUME_NAME_DOS.0),
+                )
+            } as usize;
+        }
+        unsafe {
+            let _ = CloseHandle(h);
+        }
+        if n == 0 || n > buf.len() {
+            return None;
+        }
+        let full = String::from_utf16_lossy(&buf[..n]);
+        // « \\?\C:\Users\moi » → « Users\moi »
+        let rest = full.strip_prefix(r"\\?\").unwrap_or(&full);
+        let rest = rest.split_once('\\').map_or("", |(_, r)| r);
+        Some(rest.to_owned())
+    }
+
     /// Lit les enregistrements du journal à partir de `start`.
     /// Renvoie le prochain USN et les enregistrements décodés.
     pub fn read_journal(
@@ -200,6 +252,7 @@ impl Volume {
                     out.push(UsnRecord {
                         frn: rd_u64(buf, o + 8) & FRN_MASK,
                         parent: rd_u64(buf, o + 16) & FRN_MASK,
+                        parent_raw: rd_u64(buf, o + 16),
                         usn: rd_i64(buf, o + 24),
                         time: filetime_to_unix(rd_i64(buf, o + 32)),
                         reason: rd_u32(buf, o + 40),
@@ -219,6 +272,8 @@ impl Volume {
 pub struct UsnRecord {
     pub frn: u64,
     pub parent: u64,
+    /// Numéro du dossier parent avec son numéro de séquence (pour `OpenFileById`).
+    pub parent_raw: u64,
     pub usn: i64,
     pub time: i64,
     pub reason: u32,
@@ -235,6 +290,7 @@ pub mod reason {
     pub const RENAME_OLD_NAME: u32 = 0x0000_1000;
     pub const RENAME_NEW_NAME: u32 = 0x0000_2000;
     pub const BASIC_INFO_CHANGE: u32 = 0x0000_8000;
+    pub const HARD_LINK_CHANGE: u32 = 0x0001_0000;
     pub const CLOSE: u32 = 0x8000_0000;
 }
 
@@ -524,10 +580,10 @@ pub fn read_mft(
         } else {
             r.fn_size
         };
-        // Le premier lien porte le numéro MFT (suivi par le journal USN) ; les autres liens
-        // physiques sont des entrées supplémentaires.
-        for (k, (parent, name, _)) in std::mem::take(&mut r.links).into_iter().enumerate() {
-            let idx = v.push(NONE, &name, fl, size, r.mtime, r.ctime, if k == 0 { no } else { 0 });
+        // Chaque lien physique est une entrée ; toutes portent le numéro MFT du fichier,
+        // ce qui permet au journal USN de les retrouver toutes.
+        for (parent, name, _) in std::mem::take(&mut r.links) {
+            let idx = v.push(NONE, &name, fl, size, r.mtime, r.ctime, no);
             pending.push((idx, parent));
         }
     }
@@ -574,6 +630,15 @@ mod tests {
         let cmd = v.resolve_components(&["Windows", "System32", "cmd.exe"]).expect("cmd.exe");
         assert!(v.size(cmd) > 10_000, "taille lue : {}", v.size(cmd));
         assert!(v.mtime(cmd) > 1_000_000_000);
+        // Ses liens physiques (WinSxS…) portent le même numéro MFT et sont tous retrouvés.
+        let links = v.links_of_frn(v.frn(cmd));
+        eprintln!("cmd.exe : {} liens physiques", links.len());
+        assert!(links.contains(&cmd));
+        assert!(links.iter().all(|&l| v.size(l) == v.size(cmd)));
+
+        // Chemin retrouvé à partir du numéro MFT (rattachement des dossiers inconnus).
+        let sys32_path = vol.path_of_id(v.frn(sys32)).expect("chemin de System32");
+        assert!(sys32_path.eq_ignore_ascii_case(r"Windows\System32"), "{sys32_path}");
 
         // Le journal voit la création d'un fichier.
         let j = vol.journal().unwrap();

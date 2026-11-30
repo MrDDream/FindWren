@@ -1,6 +1,6 @@
 //! Exécution des recherches : balayage parallèle de l'index, filtres, tri et lignes à afficher.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
@@ -10,7 +10,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::categories::{big_category_of, extension_of, is_windows_managed, BigCategory, Category};
-use crate::index::{flag, to_lower_same_len, EntryRef, Index, VolumeIndex, NONE};
+use crate::index::{flag, to_lower_same_len, EntryRef, Index, VolumeIndex, NONE, SEP};
 use crate::query::{glob_match, Kind, Query, Range, TermKind};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,6 +49,9 @@ pub struct SearchResult {
     pub counts: [usize; 9],
     pub elapsed_ms: f64,
     pub generation: u64,
+    /// Disposition de l'index au moment de la recherche (voir [`Index::layout`]) : si elle a
+    /// changé depuis, les références ne sont plus valables et la recherche doit être relancée.
+    pub layout: u64,
 }
 
 /// Requête prête à être exécutée sur un index donné.
@@ -132,9 +135,11 @@ impl Memo {
     fn any_ancestor(&self, v: &VolumeIndex, i: u32, pred: &dyn Fn(u32) -> bool) -> bool {
         let mut chain: [u32; 64] = [NONE; 64];
         let mut n = 0;
+        let mut depth = 0;
         let mut cur = i;
         let mut answer = false;
-        while cur != NONE && n < 64 {
+        // Profondeur illimitée ; seuls les 64 premiers maillons sont mémorisés.
+        while cur != NONE && depth < 4096 {
             match self.0[cur as usize].load(Ordering::Relaxed) {
                 1 => {
                     answer = true;
@@ -148,8 +153,11 @@ impl Memo {
                 answer = true;
                 break;
             }
-            chain[n] = cur;
-            n += 1;
+            if n < chain.len() {
+                chain[n] = cur;
+                n += 1;
+            }
+            depth += 1;
             cur = v.parent(cur);
         }
         let val = if answer { 1 } else { 2 };
@@ -209,14 +217,8 @@ impl Compiled {
             let hit = match t.kind {
                 TermKind::Substring => t.finder.find(name).is_some(),
                 TermKind::Glob => glob_match(&t.pat, name),
-                TermKind::PathSubstring => {
-                    let p = v.lower_path(i).replace('/', "\\");
-                    t.finder.find(p.as_bytes()).is_some()
-                }
-                TermKind::PathGlob => {
-                    let p = v.lower_path(i).replace('/', "\\");
-                    glob_match(&t.pat, p.as_bytes())
-                }
+                TermKind::PathSubstring => with_path(v, i, b'\\', |p| t.finder.find(p).is_some()),
+                TermKind::PathGlob => with_path(v, i, b'\\', |p| glob_match(&t.pat, p)),
             };
             if hit == t.negate {
                 return false;
@@ -251,7 +253,7 @@ impl Compiled {
             return false;
         }
         if let Some(paths) = &self.content_paths {
-            if is_dir || !paths.contains(&v.lower_path(i)) {
+            if is_dir || !with_path(v, i, SEP as u8, |p| std::str::from_utf8(p).is_ok_and(|p| paths.contains(p))) {
                 return false;
             }
         }
@@ -259,11 +261,27 @@ impl Compiled {
     }
 }
 
+thread_local! {
+    static PATH_BUF: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(Vec::with_capacity(512));
+}
+
+/// Évalue `f` sur le chemin en minuscules de l'entrée, construit dans un tampon par thread.
+fn with_path<R>(v: &VolumeIndex, i: u32, sep: u8, f: impl FnOnce(&[u8]) -> R) -> R {
+    PATH_BUF.with(|b| {
+        let mut b = b.borrow_mut();
+        v.write_lower_path(i, sep, &mut b);
+        f(&b)
+    })
+}
+
 /// Lance une recherche. Renvoie `None` si `cancel` passe à vrai pendant l'exécution.
 pub fn search(index: &Index, c: &Compiled, opts: &SearchOptions, cancel: &AtomicBool) -> Option<SearchResult> {
     let t0 = Instant::now();
     let mut matches: Vec<(EntryRef, u8)> = Vec::new();
     for (vid, v) in index.volumes() {
+        if v.offline {
+            continue;
+        }
         let targets = match &c.within {
             None => None,
             Some(t) => {
@@ -314,7 +332,22 @@ pub fn search(index: &Index, c: &Compiled, opts: &SearchOptions, cancel: &Atomic
         return None;
     }
     sort_refs(index, &mut refs, opts.sort, opts.desc, c.first_needle.as_deref());
-    Some(SearchResult { refs, counts, elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0, generation: index.generation() })
+    Some(SearchResult {
+        refs,
+        counts,
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        generation: index.generation(),
+        layout: index.layout(),
+    })
+}
+
+/// Les 8 premiers octets, en entier gros-boutiste : même ordre que la comparaison d'octets.
+#[inline]
+fn prefix8(b: &[u8]) -> u64 {
+    let mut a = [0u8; 8];
+    let n = b.len().min(8);
+    a[..n].copy_from_slice(&b[..n]);
+    u64::from_be_bytes(a)
 }
 
 /// Trie des références selon une clé.
@@ -329,42 +362,51 @@ pub fn sort_refs(index: &Index, refs: &mut [EntryRef], key: SortKey, desc: bool,
         let (vb, ib) = get(b);
         va.lower_name(ia).cmp(vb.lower_name(ib)).then_with(|| va.name(ia).cmp(vb.name(ib)))
     };
+    // Tri par clés extraites une fois pour toutes : (clé principale, 8 premiers octets du nom).
+    // Les comparaisons se font presque toujours sur des entiers, sans aller lire les noms.
+    let by_keys = |refs: &mut [EntryRef], primary: &(dyn Fn(EntryRef, &VolumeIndex, u32) -> u64 + Sync)| {
+        let mut keyed: Vec<(u64, u64, EntryRef)> = refs
+            .par_iter()
+            .map(|r| {
+                let (v, i) = get(r);
+                (primary(*r, v, i), prefix8(v.lower_name(i)), *r)
+            })
+            .collect();
+        keyed.par_sort_unstable_by(|a, b| {
+            a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then_with(|| by_name(&a.2, &b.2)).then(a.2.cmp(&b.2))
+        });
+        for (k, (_, _, r)) in keyed.into_iter().enumerate() {
+            refs[k] = r;
+        }
+    };
+    // Entier signé → non signé en conservant l'ordre.
+    let ord_i64 = |x: i64| (x as u64) ^ (1 << 63);
     match key {
-        SortKey::Name => refs.par_sort_unstable_by(|a, b| by_name(a, b).then(a.cmp(b))),
-        SortKey::Size => refs.par_sort_unstable_by(|a, b| {
-            let (va, ia) = get(a);
-            let (vb, ib) = get(b);
-            va.size(ia).cmp(&vb.size(ib)).then_with(|| by_name(a, b))
-        }),
-        SortKey::Mtime => refs.par_sort_unstable_by(|a, b| {
-            let (va, ia) = get(a);
-            let (vb, ib) = get(b);
-            va.mtime(ia).cmp(&vb.mtime(ib)).then_with(|| by_name(a, b))
-        }),
-        SortKey::Ctime => refs.par_sort_unstable_by(|a, b| {
-            let (va, ia) = get(a);
-            let (vb, ib) = get(b);
-            va.ctime(ia).cmp(&vb.ctime(ib)).then_with(|| by_name(a, b))
-        }),
-        SortKey::Ext => refs.par_sort_unstable_by(|a, b| {
-            let (va, ia) = get(a);
-            let (vb, ib) = get(b);
-            let ea = extension_of(std::str::from_utf8(va.lower_name(ia)).unwrap_or(""));
-            let eb = extension_of(std::str::from_utf8(vb.lower_name(ib)).unwrap_or(""));
-            ea.cmp(eb).then_with(|| by_name(a, b))
+        SortKey::Name => by_keys(refs, &|_, _, _| 0),
+        SortKey::Size => by_keys(refs, &|_, v, i| v.size(i)),
+        SortKey::Mtime => by_keys(refs, &|_, v, i| ord_i64(v.mtime(i))),
+        SortKey::Ctime => by_keys(refs, &|_, v, i| ord_i64(v.ctime(i))),
+        SortKey::Ext => by_keys(refs, &|_, v, i| {
+            prefix8(extension_of(std::str::from_utf8(v.lower_name(i)).unwrap_or("")).as_bytes())
         }),
         SortKey::Path => {
-            let mut keyed: Vec<(String, EntryRef)> = refs
-                .par_iter()
-                .map(|r| {
-                    let (v, i) = get(r);
-                    (to_lower_same_len(&v.dir_path(i)), *r)
+            // Les résultats partagent peu de dossiers : on classe une fois chaque dossier parent
+            // distinct, puis on trie les résultats par (rang du dossier, nom), sans chaîne par résultat.
+            let mut dirs: Vec<(u16, u32)> = refs.iter().map(|r| (r.vol(), get(r).0.parent(r.idx()))).collect();
+            dirs.par_sort_unstable();
+            dirs.dedup();
+            let mut keyed: Vec<(String, (u16, u32))> = dirs
+                .into_par_iter()
+                .map(|(vol, p)| {
+                    let v = index.volume(vol).expect("volume");
+                    let path = if p == NONE { String::new() } else { to_lower_same_len(&v.path(p)) };
+                    (path, (vol, p))
                 })
                 .collect();
-            keyed.par_sort_unstable_by(|(pa, a), (pb, b)| pa.cmp(pb).then_with(|| by_name(a, b)));
-            for (k, (_, r)) in keyed.into_iter().enumerate() {
-                refs[k] = r;
-            }
+            keyed.par_sort_unstable();
+            let rank: HashMap<(u16, u32), u32> =
+                keyed.into_iter().enumerate().map(|(k, (_, d))| (d, k as u32)).collect();
+            by_keys(refs, &|r, v, i| rank.get(&(r.vol(), v.parent(i))).copied().unwrap_or(0) as u64);
         }
         SortKey::Relevance => {
             // Pertinence : nom exact, puis commence par, puis contient ; à égalité, le plus récent.
@@ -495,7 +537,7 @@ mod tests {
         let got = names(&idx, "RAPPORT", SearchOptions::default());
         assert_eq!(
             got,
-            vec!["capture_rapport.png", "rapport mensuel.docx", "rapport_annuel_2026.pdf", "rapports"]
+            ["capture_rapport.png", "rapport mensuel.docx", "rapport_annuel_2026.pdf", "rapports"]
                 .iter()
                 .map(|s| {
                     // Le nom d'origine garde sa casse.
@@ -565,5 +607,50 @@ mod tests {
         let idx = sample();
         let c = Compiled::new(&parse("rapport", Now(0)), &idx);
         assert!(search(&idx, &c, &SearchOptions::default(), &AtomicBool::new(true)).is_none());
+    }
+
+    #[test]
+    fn sort_by_path_groups_folders() {
+        let idx = sample();
+        let got: Vec<String> = {
+            let c = Compiled::new(&parse("fichier:", Now(0)), &idx);
+            let opts = SearchOptions { sort: SortKey::Path, include_hidden: true, ..Default::default() };
+            let res = search(&idx, &c, &opts, &AtomicBool::new(false)).unwrap();
+            res.refs.iter().map(|r| row(&idx, *r, None).unwrap().path).collect()
+        };
+        let mut sorted = got.clone();
+        sorted.sort_by_key(|p| {
+            let (d, n) = p.rsplit_once(SEP).unwrap();
+            (d.to_lowercase(), n.to_lowercase())
+        });
+        assert_eq!(got, sorted);
+        assert_eq!(got.len(), 7);
+    }
+
+    #[test]
+    fn deep_hidden_ancestor_is_detected() {
+        let info = VolumeInfo {
+            key: "C:".into(),
+            kind: VolumeKind::Scan,
+            fs: "test".into(),
+            usn_journal_id: 0,
+            next_usn: 0,
+            scanned_at: 0,
+        };
+        let mut v = VolumeIndex::new(info, "C:", 0);
+        let mut cur = v.push(0, "cache", flag::DIR | flag::HIDDEN, 0, 0, 0, 0);
+        for k in 0..100 {
+            cur = v.push(cur, &format!("n{k}"), flag::DIR, 0, 0, 0, 0);
+        }
+        v.push(cur, "profond.txt", 0, 1, 0, 0, 0);
+        let mut idx = Index::new();
+        idx.put_volume(v);
+        assert!(names(&idx, "profond", SearchOptions::default()).is_empty());
+        let opts = SearchOptions { include_hidden: true, ..Default::default() };
+        assert_eq!(names(&idx, "profond", opts), vec!["profond.txt"]);
+        assert_eq!(
+            names(&idx, r"n98\n99\prof", SearchOptions { include_hidden: true, ..Default::default() }),
+            vec!["profond.txt"]
+        );
     }
 }

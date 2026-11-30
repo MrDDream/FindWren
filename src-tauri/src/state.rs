@@ -130,6 +130,27 @@ impl AppState {
         }
     }
 
+    /// Surveille l'arrivée de nouveaux disques (clé USB, disque externe, lecteur réseau monté).
+    pub fn watch_drives(self: &Arc<Self>) {
+        let st = Arc::downgrade(self);
+        let _ = std::thread::Builder::new().name("findwren-lecteurs".into()).spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(20));
+            let Some(st) = st.upgrade() else { break };
+            if st.quitting.load(Ordering::Relaxed) {
+                break;
+            }
+            let added = st.settings.write().discover_volumes();
+            if added.is_empty() {
+                continue;
+            }
+            log::info!("nouveaux disques : {}", added.join(", "));
+            st.save_settings();
+            let settings = st.settings.read().clone();
+            st.engine.configure_async(&settings);
+            let _ = st.app.emit("settings-changed", &settings);
+        });
+    }
+
     pub fn save_settings(&self) {
         if let Err(e) = self.settings.read().save(&self.paths.settings_file()) {
             log::warn!("enregistrement des paramètres impossible : {e}");
@@ -189,6 +210,11 @@ impl AppState {
         let results = self.results.read();
         let Some(r) = results.get(tab) else { return Vec::new() };
         let idx = self.engine.index.read();
+        // Index réorganisé depuis la recherche (volume relu, compactage) : les références ne sont
+        // plus valables ; l'interface relance la recherche à la réception de « index-changed ».
+        if r.res.layout != idx.layout() {
+            return Vec::new();
+        }
         let end = offset.saturating_add(limit).min(r.res.refs.len());
         if offset >= end {
             return Vec::new();
@@ -353,7 +379,8 @@ impl AppState {
                         st.emit_content();
                     }
                 };
-                if let Err(e) = ci.update(files, &cancel, &progress) {
+                let keep = st.engine.index.read().offline_roots();
+                if let Err(e) = ci.update(files, &keep, &cancel, &progress) {
                     st.content_status.lock().error = Some(e.to_string());
                 }
                 st.content_status.lock().running = false;

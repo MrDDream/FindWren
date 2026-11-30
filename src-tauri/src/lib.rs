@@ -133,6 +133,7 @@ pub fn run() {
             );
             let state = Arc::new(AppState::new(handle.clone(), engine, paths, settings.clone()));
             app.manage(state.clone());
+            state.watch_drives();
 
             shortcuts::register(&handle, &settings);
             if let Err(e) = build_tray(&handle) {
