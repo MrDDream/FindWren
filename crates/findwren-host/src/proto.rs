@@ -127,6 +127,37 @@ pub enum Request {
         groups: bool,
     },
     ContentStatus,
+    /// Connexion à un partage réseau avec ces identifiants ; enregistrés si l'accès fonctionne
+    /// (identifiant vide : accès sans identifiant, l'éventuel identifiant enregistré est oublié).
+    ShareConnect {
+        path: String,
+        user: String,
+        password: Secret,
+    },
+    /// Oublie l'identifiant enregistré pour ce partage.
+    ShareForget {
+        share: String,
+    },
+    /// Partages ayant un identifiant enregistré.
+    Shares,
+}
+
+/// Mot de passe : jamais affiché dans les journaux (`Debug`).
+#[derive(Clone, Serialize, Deserialize, Default)]
+#[serde(transparent)]
+pub struct Secret(pub String);
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("\"***\"")
+    }
+}
+
+/// Partage réseau et identifiant enregistré (sans le mot de passe).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ShareCred {
+    pub share: String,
+    pub user: String,
 }
 
 impl Request {
@@ -157,6 +188,7 @@ pub enum Response {
     Settings(EngineSettings),
     Dupes(DupesSnapshot),
     Content(ContentStatus),
+    Shares(Vec<ShareCred>),
 }
 
 impl Response {

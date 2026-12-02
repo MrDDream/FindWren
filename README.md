@@ -62,6 +62,13 @@ vers l'Explorateur possible.
 - Comme pour Everything, l'index couvre tout le volume : sur un PC partagé, chaque utilisateur
   connecté peut voir les **noms** des fichiers des autres (pas leur contenu).
 - Données du service : `%ProgramData%\FindWren` (index, paramètres du moteur, journal `service.log`).
+- **Partages réseau** : le compte système n'a ni vos identifiants réseau ni vos lecteurs mappés.
+  « Paramètres › Indexation › Emplacement réseau » demande le chemin `\\serveur\partage` et, si le
+  NAS en exige un, un identifiant et un mot de passe. Le service vérifie l'accès, puis garde le mot
+  de passe chiffré par DPAPI (déchiffrable par le seul compte système) dans
+  `%ProgramData%\FindWren\identifiants.json`. Un lecteur mappé (`Z:`) choisi dans « Ajouter un
+  emplacement » est converti en chemin `\\serveur\partage`. L'intervalle entre deux analyses se
+  règle pour chaque emplacement (5 min à 24 h, ou au démarrage seulement).
 - Sans service (développement, Linux), le moteur tourne dans l'application ; sans droits
   administrateur, les volumes sont alors analysés de façon classique.
 

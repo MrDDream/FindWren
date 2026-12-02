@@ -12,6 +12,7 @@ pub mod dupes;
 pub mod engine;
 pub mod exclusions;
 pub mod index;
+pub mod netshare;
 pub mod platform;
 pub mod query;
 pub mod search;

@@ -8,7 +8,9 @@ use findwren_core::config::Settings;
 use findwren_core::dupes::DupMode;
 use findwren_core::volumes::{space, DriveKind};
 use findwren_core::{IndexStatus, Row};
-use findwren_host::{ContentStatus, DupesSnapshot, Request, SearchRequest, SearchResponse};
+use findwren_host::{
+    ContentStatus, DupesSnapshot, Request, Response, SearchRequest, SearchResponse, Secret, ShareCred,
+};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -551,6 +553,40 @@ pub async fn dupes_state(state: St<'_>) -> Result<DupesSnapshot, String> {
 #[tauri::command]
 pub fn content_status(state: St<'_>) -> Result<ContentStatus, String> {
     state.content()
+}
+
+// ---------- Partages réseau ----------
+
+/// Chemin réseau d'un emplacement choisi : UNC tel quel, lecteur mappé converti (`Z:\x` →
+/// `\\serveur\partage\x`), `None` pour un emplacement local. Calculé ici, dans la session de
+/// l'utilisateur, car le service ne voit pas ses lecteurs mappés.
+#[tauri::command]
+pub fn network_location(path: String) -> Option<String> {
+    findwren_core::netshare::network_path(&path)
+}
+
+/// Vérifie l'accès à un partage avec ces identifiants ; le moteur les enregistre s'il réussit.
+#[tauri::command]
+pub async fn share_connect(state: St<'_>, path: String, user: String, password: String) -> Result<(), String> {
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        st.backend.call(Request::ShareConnect { path, user, password: Secret(password) }).map(|_| ())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub fn share_forget(state: St<'_>, share: String) -> Result<(), String> {
+    state.backend.call(Request::ShareForget { share }).map(|_| ())
+}
+
+#[tauri::command]
+pub fn shares_list(state: St<'_>) -> Result<Vec<ShareCred>, String> {
+    match state.backend.call(Request::Shares)? {
+        Response::Shares(v) => Ok(v),
+        r => Err(format!("réponse inattendue du moteur : {r:?}")),
+    }
 }
 
 #[derive(Serialize)]

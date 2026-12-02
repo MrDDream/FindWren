@@ -62,7 +62,21 @@ jobs:
       - run: npm ci
       - name: Tests du moteur et du protocole (tube nommé)
         run: cargo test -p findwren-core -p findwren-host
-      - name: Lecture NTFS réelle (MFT + journal USN de C:)
+      # Partage SMB local et compte dédié : connexion réelle avec identifiants (netshare::real_share).
+      - name: Partage réseau de test
+        shell: pwsh
+        run: |
+          $pw = "Fw-" + [guid]::NewGuid().ToString("N").Substring(0, 12) + "!a1"
+          Write-Output "::add-mask::$pw"
+          net user fwtest $pw /add | Out-Null
+          New-Item -ItemType Directory -Force C:\fwshare | Out-Null
+          Set-Content C:\fwshare\exemple.txt "FindWren"
+          icacls C:\fwshare /grant "fwtest:(OI)(CI)R" | Out-Null
+          net share fwshare=C:\fwshare /grant:fwtest,READ
+          "FINDWREN_TEST_SHARE=\\localhost\fwshare" >> $env:GITHUB_ENV
+          "FINDWREN_TEST_USER=$env:COMPUTERNAME\fwtest" >> $env:GITHUB_ENV
+          "FINDWREN_TEST_PASSWORD=$pw" >> $env:GITHUB_ENV
+      - name: Lecture NTFS réelle (MFT + journal USN de C:) et partage réseau
         run: cargo test -p findwren-core -- --ignored --nocapture
       - name: Service Windows
         shell: pwsh

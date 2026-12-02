@@ -203,6 +203,7 @@ const dupes = {
 };
 
 const GB = 1024 ** 3;
+const shares: { share: string; user: string }[] = [{ share: '\\\\NAS\\docker', user: 'moi' }];
 mockWindows(location.pathname.includes('launcher') ? 'launcher' : 'main');
 // Vignettes : pas de protocole thumb:// dans le navigateur (l'image échoue, l'icône prend le relais).
 (window as unknown as { __TAURI_INTERNALS__: Record<string, unknown> }).__TAURI_INTERNALS__.convertFileSrc = (p: string, proto = 'asset') =>
@@ -244,6 +245,16 @@ mockIPC(
         return ROWS.slice(0, 5);
       case 'dupes_state':
         return dupes;
+      case 'network_location':
+        return String(a.path).startsWith('\\\\') ? String(a.path) : null;
+      case 'share_connect':
+        return new Promise((ok, ko) =>
+          setTimeout(() => (a.password === 'faux' ? ko('Identifiant ou mot de passe incorrect') : ok(shares.push({ share: String(a.path), user: String(a.user) }))), 600),
+        );
+      case 'share_forget':
+        return null;
+      case 'shares_list':
+        return shares;
       case 'content_status':
         return { enabled: false, running: false, done: 0, total: 0, documents: 0, error: null };
       case 'app_info':

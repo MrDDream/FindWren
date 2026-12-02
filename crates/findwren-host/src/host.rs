@@ -10,13 +10,14 @@ use std::time::{Duration, Instant};
 use findwren_core::config::{EngineSettings, Paths};
 use findwren_core::content::ContentIndex;
 use findwren_core::dupes::{find_duplicates, DupMode, DupOptions, HashCache};
+use findwren_core::netshare::{self, Credentials};
 use findwren_core::query::{Kind, Query, Range};
 use findwren_core::{
     parse, row, search, Category, Compiled, Engine, EngineEvent, Now, Row, SearchOptions, SearchResult, SortKey,
 };
 use parking_lot::{Mutex, RwLock};
 
-use crate::proto::{ContentStatus, DupesSnapshot, Event, Request, Response, SearchRequest, SearchResponse};
+use crate::proto::{ContentStatus, DupesSnapshot, Event, Request, Response, SearchRequest, SearchResponse, ShareCred};
 
 type Emit = Arc<dyn Fn(Event) + Send + Sync>;
 /// Enregistre les paramètres du moteur (fichier du service, ou paramètres de l'interface en mode local).
@@ -206,7 +207,45 @@ impl Host {
             }
             Request::DupesState { groups } => Response::Dupes(self.dupes_snapshot(groups)),
             Request::ContentStatus => Response::Content(self.content_snapshot()),
+            Request::ShareConnect { path, user, password } => match self.share_connect(&path, &user, &password.0) {
+                Ok(()) => Response::Ok,
+                Err(e) => Response::Error(e),
+            },
+            Request::ShareForget { share } => {
+                let mut c = Credentials::load(&self.paths.credentials_file());
+                match c.remove(&share) {
+                    Ok(_) => Response::Ok,
+                    Err(e) => Response::err(e),
+                }
+            }
+            Request::Shares => Response::Shares(
+                Credentials::load(&self.paths.credentials_file())
+                    .list()
+                    .into_iter()
+                    .map(|(share, user)| ShareCred { share, user })
+                    .collect(),
+            ),
         }
+    }
+
+    // ---------- Partages réseau ----------
+
+    /// Vérifie l'accès au partage avec ces identifiants, puis les enregistre.
+    fn share_connect(&self, path: &str, user: &str, password: &str) -> Result<(), String> {
+        let share = netshare::share_root(path).ok_or(r"Chemin réseau attendu, sous la forme \\serveur\partage")?;
+        let user = user.trim();
+        netshare::connect(&share, user, password)?;
+        if let Err(e) = netshare::check_access(path, Duration::from_secs(20)) {
+            if user.is_empty() && netshare::is_denied(&e) {
+                return Err(netshare::error_message(1244));
+            }
+            return Err(e);
+        }
+        let mut creds = Credentials::load(&self.paths.credentials_file());
+        let res = if user.is_empty() { creds.remove(&share).map(|_| ()) } else { creds.set(&share, user, password) };
+        res.map_err(|e| format!("Enregistrement de l'identifiant impossible : {e}"))?;
+        log::info!("{share} : accès vérifié{}", if user.is_empty() { String::new() } else { format!(" ({user})") });
+        Ok(())
     }
 
     // ---------- Paramètres ----------

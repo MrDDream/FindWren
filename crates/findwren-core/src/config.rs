@@ -415,6 +415,10 @@ impl Paths {
     pub fn content_dir(&self) -> PathBuf {
         self.data.join("contenu")
     }
+    /// Identifiants des partages réseau (mots de passe chiffrés).
+    pub fn credentials_file(&self) -> PathBuf {
+        self.data.join("identifiants.json")
+    }
 }
 
 #[cfg(test)]

@@ -2,12 +2,13 @@
   // Paramètres : indexation, exclusions, raccourcis, apparence, à propos. Enregistrement automatique.
   import { openUrl } from '@tauri-apps/plugin-opener';
   import { ask, open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog';
-  import { api, on, type ContentStatus, type Settings, type VolumeConfig } from '../api';
+  import { api, on, type ContentStatus, type Settings, type ShareCred, type VolumeConfig } from '../api';
   import { emptyFilters, store, type Tab } from '../app.svelte';
   import { BUILTIN_KEYS, captureKeys, DEFAULT_SHORTCUTS, prettyKeys } from '../keys';
   import { updates } from '../updates.svelte';
   import Icon from '../components/Icon.svelte';
   import Logo from '../components/Logo.svelte';
+  import ShareDialog from '../components/ShareDialog.svelte';
   import Switch from '../components/Switch.svelte';
   import { ACCENTS } from '../filetypes';
   import { fmtAgo, fmtNum, fmtSize, plural } from '../format';
@@ -30,10 +31,15 @@
   let info = $state<{ version: string; platform: string; repository: string } | null>(null);
   let content = $state<ContentStatus | null>(null);
   let tick = $state(0);
+  /** Partages ayant un identifiant enregistré. */
+  let shares = $state<ShareCred[]>([]);
+  /** Boîte « emplacement réseau » ouverte. */
+  let shareDlg = $state<{ path: string; user: string; editing: boolean } | null>(null);
 
   $effect(() => {
     api.appInfo().then((i) => (info = i)).catch(() => {});
     api.contentStatus().then((c) => (content = c)).catch(() => {});
+    loadShares();
     const un = on<ContentStatus>('content-status', (c) => (content = c));
     const t = setInterval(() => tick++, 1000);
     return () => {
@@ -50,6 +56,66 @@
   }
 
   // ---------- Indexation ----------
+  function loadShares() {
+    api.sharesList().then((l) => (shares = l)).catch(() => {});
+  }
+  /** `\\serveur\partage` d'un chemin réseau. */
+  const shareRoot = (key: string) => key.match(/^\\\\[^\\]+\\[^\\]+/)?.[0] ?? null;
+  const isNetwork = (v: VolumeConfig) => v.kind === 'network' || v.key.startsWith('\\\\');
+  const shareUser = (v: VolumeConfig) => shares.find((x) => x.share.toLowerCase() === shareRoot(v.key)?.toLowerCase())?.user ?? '';
+
+  /** Intervalles proposés entre deux analyses (minutes ; 0 = jamais en dehors du démarrage). */
+  const INTERVALS = [
+    { m: 5, label: '5 min' },
+    { m: 15, label: '15 min' },
+    { m: 30, label: '30 min' },
+    { m: 60, label: '1 h' },
+    { m: 180, label: '3 h' },
+    { m: 360, label: '6 h' },
+    { m: 720, label: '12 h' },
+    { m: 1440, label: '24 h' },
+    { m: 0, label: 'Jamais' },
+  ];
+  function intervalLabel(m: number): string {
+    return INTERVALS.find((x) => x.m === m)?.label ?? (m >= 60 && m % 60 === 0 ? `${m / 60} h` : `${m} min`);
+  }
+  /** Le volume est-il réanalysé périodiquement (pas de suivi en temps réel) ? */
+  function periodic(v: VolumeConfig): boolean {
+    if (v.kind === 'removable') return false;
+    const st = volStatus(v);
+    if (st?.mode === 'usn') return false;
+    return isNetwork(v) || !isDrive(v) || st?.mode === 'scan' || !v.fs.toUpperCase().includes('NTFS');
+  }
+  function rescanText(v: VolumeConfig): string {
+    return v.rescan_minutes === 0 ? 'Analyse au démarrage seulement' : `Analyse toutes les ${intervalLabel(v.rescan_minutes)}`;
+  }
+
+  function removeVolume(i: number) {
+    const v = s?.volumes[i];
+    edit((n) => n.volumes.splice(i, 1));
+    const root = v && isNetwork(v) ? shareRoot(v.key) : null;
+    // Identifiant oublié si plus aucun emplacement n'utilise ce partage.
+    if (root && !s?.volumes.some((x, j) => j !== i && shareRoot(x.key)?.toLowerCase() === root.toLowerCase())) {
+      api.shareForget(root).then(loadShares).catch(() => {});
+    }
+  }
+
+  function addNetwork(path: string, user: string) {
+    const editing = shareDlg?.editing;
+    shareDlg = null;
+    loadShares();
+    if (editing) {
+      store.toast("Identifiants enregistrés : le partage sera relu d'ici une minute");
+      return;
+    }
+    if (s?.volumes.some((v) => v.key.toLowerCase() === path.toLowerCase())) {
+      store.toast('Cet emplacement est déjà indexé', 'error');
+      return;
+    }
+    const name = path.split('\\').filter(Boolean).join(' · ') || path;
+    edit((n) => n.volumes.push({ key: path, label: name, enabled: true, kind: 'network', fs: 'SMB', rescan_minutes: 60 }));
+    store.toast(user ? `${path} ajouté (connexion en tant que ${user})` : `${path} ajouté`);
+  }
   function volStatus(v: VolumeConfig) {
     return status?.volumes.find((x) => x.key === v.key);
   }
@@ -62,23 +128,30 @@
     const count = st?.entries ? ` · ${fmtNum(st.entries)} éléments` : '';
     if (st?.mode === 'usn') return `Journal USN · mises à jour en temps réel${count}`;
     if (v.kind === 'removable') return `Analyse complète à chaque branchement${count}`;
-    if (v.kind === 'network' || v.key.startsWith('\\\\')) return `Analyse toutes les ${v.rescan_minutes} min · ${v.key}${count}`;
-    return `Analyse toutes les ${v.rescan_minutes} min${count}`;
+    if (isNetwork(v)) {
+      const u = shareUser(v);
+      return `${rescanText(v)} · ${v.key}${u ? ` · ${u}` : ''}${count}`;
+    }
+    return `${rescanText(v)}${count}`;
   }
   const isDrive = (v: VolumeConfig) => /^[A-Za-z]:$/.test(v.key);
 
   async function addLocation() {
     const dir = await openDialog({ directory: true, title: 'Ajouter un emplacement à indexer' });
     if (!dir || Array.isArray(dir)) return;
+    // Partage réseau ou lecteur mappé (Z:) : le service a besoin du chemin \\serveur\partage et,
+    // souvent, d'un identifiant.
+    const net = await api.networkLocation(dir).catch(() => null);
+    if (net) {
+      shareDlg = { path: net, user: '', editing: false };
+      return;
+    }
     if (s?.volumes.some((v) => v.key.toLowerCase() === dir.toLowerCase())) {
       store.toast('Cet emplacement est déjà indexé', 'error');
       return;
     }
     const name = dir.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || dir;
-    const network = dir.startsWith('\\\\');
-    edit((n) =>
-      n.volumes.push({ key: dir, label: network ? `${name} (réseau)` : name, enabled: true, kind: network ? 'network' : 'fixed', fs: network ? 'SMB' : '', rescan_minutes: 15 }),
-    );
+    edit((n) => n.volumes.push({ key: dir, label: name, enabled: true, kind: 'fixed', fs: '', rescan_minutes: 15 }));
   }
 
   async function rebuild() {
@@ -252,6 +325,9 @@
             <section class="card">
               <div class="chead">
                 <h3>Emplacements indexés</h3>
+                <button type="button" class="ghost add" onclick={() => (shareDlg = { path: '', user: '', editing: false })}
+                  ><Icon name="server" size={16} />Emplacement réseau</button
+                >
                 <button type="button" class="ghost add" onclick={addLocation}><Icon name="plus" size={16} stroke={2} />Ajouter un emplacement</button>
               </div>
               {#each s.volumes as v, i (v.key)}
@@ -261,8 +337,32 @@
                     <span class="lt"><strong class="ellipsis">{v.label}</strong>{#if v.fs}<span class="mono fs">{v.fs}</span>{/if}</span>
                     <span class="ld" class:off={!v.enabled} class:err={volStatus(v)?.state === 'error'}>{volSubtitle(v)}</span>
                   </div>
+                  {#if periodic(v) && v.enabled}
+                    <select
+                      class="interval"
+                      aria-label="Intervalle entre deux analyses de {v.label}"
+                      title="Intervalle entre deux analyses"
+                      value={v.rescan_minutes}
+                      onchange={(e) => {
+                        const m = Number(e.currentTarget.value);
+                        edit((n) => (n.volumes[i].rescan_minutes = m));
+                      }}
+                    >
+                      {#each INTERVALS as o (o.m)}<option value={o.m}>{o.m ? `Toutes les ${o.label}` : 'Au démarrage seulement'}</option>{/each}
+                      {#if !INTERVALS.some((o) => o.m === v.rescan_minutes)}<option value={v.rescan_minutes}>Toutes les {intervalLabel(v.rescan_minutes)}</option>{/if}
+                    </select>
+                  {/if}
+                  {#if isNetwork(v) && shareRoot(v.key)}
+                    <button
+                      type="button"
+                      class="btn icon small"
+                      aria-label="Identifiants de {v.label}"
+                      title="Identifiants du partage"
+                      onclick={() => (shareDlg = { path: v.key, user: shareUser(v), editing: true })}><Icon name="shield" /></button
+                    >
+                  {/if}
                   {#if !isDrive(v)}
-                    <button type="button" class="btn icon small" aria-label="Retirer {v.label}" onclick={() => edit((n) => n.volumes.splice(i, 1))}><Icon name="trash" /></button>
+                    <button type="button" class="btn icon small" aria-label="Retirer {v.label}" onclick={() => removeVolume(i)}><Icon name="trash" /></button>
                   {/if}
                   <Switch checked={v.enabled} label="Indexer {v.label}" onchange={(c) => edit((n) => (n.volumes[i].enabled = c))} />
                 </div>
@@ -439,6 +539,10 @@
   </div>
 </div>
 
+{#if shareDlg}
+  <ShareDialog path={shareDlg.path} user={shareDlg.user} editing={shareDlg.editing} onclose={() => (shareDlg = null)} ondone={addNetwork} />
+{/if}
+
 <style>
   .update {
     display: flex;
@@ -607,6 +711,17 @@
     margin: 0;
     font-size: 15px;
     font-weight: 600;
+  }
+  .interval {
+    height: 32px;
+    padding: 0 8px;
+    border: 1px solid var(--border-strong);
+    border-radius: 8px;
+    background: var(--surface);
+    color: var(--text-2);
+    font: inherit;
+    font-size: 12px;
+    cursor: pointer;
   }
   .add {
     height: 34px;

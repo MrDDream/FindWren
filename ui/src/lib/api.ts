@@ -73,6 +73,12 @@ export interface SideVolume {
 
 export type DriveKind = 'fixed' | 'removable' | 'network' | 'other';
 
+/** Partage réseau ayant un identifiant enregistré (le mot de passe ne quitte jamais le moteur). */
+export interface ShareCred {
+  share: string;
+  user: string;
+}
+
 export interface VolumeConfig {
   key: string;
   label: string;
@@ -222,6 +228,10 @@ export const api = {
   dupesCancel: () => invoke<void>('dupes_cancel'),
   dupesState: () => invoke<DupesSnapshot>('dupes_state'),
   contentStatus: () => invoke<ContentStatus>('content_status'),
+  networkLocation: (path: string) => invoke<string | null>('network_location', { path }),
+  shareConnect: (path: string, user: string, password: string) => invoke<void>('share_connect', { path, user, password }),
+  shareForget: (share: string) => invoke<void>('share_forget', { share }),
+  sharesList: () => invoke<ShareCred[]>('shares_list'),
   appInfo: () => invoke<{ version: string; platform: string; repository: string }>('app_info'),
   launcherHide: () => invoke<void>('launcher_hide'),
   showMain: (query?: string) => invoke<void>('show_main', { query: query ?? null }),

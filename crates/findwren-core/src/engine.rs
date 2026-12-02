@@ -569,6 +569,16 @@ impl Engine {
         });
     }
 
+    /// Ouvre la connexion au partage avec l'identifiant enregistré pour lui, s'il y en a un.
+    fn connect_share(&self, share: &str) {
+        let creds = crate::netshare::Credentials::load(&self.paths.credentials_file());
+        if let Some((user, password)) = creds.get(share) {
+            if let Err(e) = crate::netshare::connect(share, &user, &password) {
+                log::warn!("{share} : {e}");
+            }
+        }
+    }
+
     fn mark_online(&self, key: &str) {
         if self.index.write().set_offline(key, false) {
             self.changed(1);
@@ -690,8 +700,31 @@ impl Engine {
         let removable = cfg.kind == DriveKind::Removable;
         let mut present = false;
         let mut force = false;
+        // Partage réseau : connexion avec les identifiants enregistrés avant chaque vérification.
+        let share = crate::netshare::share_root(&root);
         loop {
+            if let Some(sh) = &share {
+                self.connect_share(sh);
+            }
             if !is_present(&root) {
+                // Accès refusé (identifiants absents ou faux) : erreur explicite, pas « hors ligne ».
+                if share.is_some() {
+                    if let Err(msg) = crate::netshare::check_access(&root, Duration::from_secs(10)) {
+                        if crate::netshare::is_denied(&msg) {
+                            log::warn!("{} : {msg}", cfg.key);
+                            self.set_volume_status(&cfg.key, |v| {
+                                v.state = "error".into();
+                                v.mode = "scan".into();
+                                v.error = Some(msg.clone());
+                            });
+                            present = false;
+                            if !sleep_unless(cancel, Duration::from_secs(60)) {
+                                return;
+                            }
+                            continue;
+                        }
+                    }
+                }
                 self.mark_offline(&cfg.key, "scan");
                 present = false;
                 if !sleep_unless(cancel, Duration::from_secs(30)) {
@@ -702,6 +735,13 @@ impl Engine {
             let newly_plugged = removable && !present;
             present = true;
             self.mark_online(&cfg.key);
+            // Accès rétabli (identifiants corrigés) : l'erreur d'accès n'a plus lieu d'être.
+            self.set_volume_status(&cfg.key, |v| {
+                if v.state == "error" && v.error.as_deref().is_some_and(crate::netshare::is_denied) {
+                    v.state = "periodic".into();
+                    v.error = None;
+                }
+            });
             let (has_index, age) = {
                 let idx = self.index.read();
                 match idx.volume_id(&cfg.key).and_then(|id| idx.volume(id)) {

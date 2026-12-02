@@ -11,7 +11,10 @@ pub mod server;
 
 pub use client::Client;
 pub use host::Host;
-pub use proto::{ContentStatus, DupesSnapshot, Event, Request, Response, SearchRequest, SearchResponse, SOCKET_NAME};
+pub use proto::{
+    ContentStatus, DupesSnapshot, Event, Request, Response, SearchRequest, SearchResponse, Secret, ShareCred,
+    SOCKET_NAME,
+};
 pub use server::{serve, Broadcaster};
 
 #[cfg(test)]
@@ -222,5 +225,21 @@ mod tests {
         assert!(c.enabled);
         let h = host.clone();
         within("arrêt de l'hôte", move || h.shutdown());
+    }
+
+    /// Partages réseau : chemin non UNC refusé, mot de passe jamais affiché, liste vide au départ.
+    #[test]
+    fn share_requests() {
+        let data = tempfile::tempdir().unwrap();
+        let paths = Paths { config: data.path().join("cfg"), data: data.path().join("data") };
+        let settings = EngineSettings { volumes: Vec::new(), compute_hashes: false, ..Default::default() };
+        let host = Host::start_with(paths, Some(settings), Box::new(|_| {}), Arc::new(|_| {}), false);
+        let req =
+            Request::ShareConnect { path: r"C:\Users".into(), user: "moi".into(), password: Secret("s3cret".into()) };
+        assert!(!format!("{req:?}").contains("s3cret"));
+        assert!(matches!(host.handle(req), Response::Error(e) if e.contains("serveur")));
+        assert!(matches!(host.handle(Request::Shares), Response::Shares(v) if v.is_empty()));
+        assert!(matches!(host.handle(Request::ShareForget { share: r"\\NAS\x".into() }), Response::Ok));
+        host.shutdown();
     }
 }
