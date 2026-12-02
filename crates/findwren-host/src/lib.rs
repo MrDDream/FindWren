@@ -167,4 +167,60 @@ mod tests {
         let Response::Search(r) = client.call(Request::Search(req)).unwrap() else { panic!() };
         assert!(r.total >= 1, "cmd.exe introuvable");
     }
+
+    /// Exécute `f` dans un thread et échoue (au lieu de bloquer le test) s'il ne rend pas la main.
+    fn within<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.recv_timeout(Duration::from_secs(20)).unwrap_or_else(|_| panic!("bloqué : {what}"))
+    }
+
+    fn content_settings(on: bool) -> EngineSettings {
+        EngineSettings {
+            volumes: Vec::new(),
+            exclusions: Vec::new(),
+            index_content: on,
+            compute_hashes: false,
+            index_new_drives: false,
+            ..Default::default()
+        }
+    }
+
+    /// Contenu activé dès le démarrage : l'hôte démarre et répond (ancien interblocage sur `content`).
+    #[test]
+    fn starts_with_content_enabled() {
+        let data = tempfile::tempdir().unwrap();
+        let paths = Paths { config: data.path().join("cfg"), data: data.path().join("data") };
+        let host = within("démarrage de l'hôte", move || {
+            Host::start_with(paths, Some(content_settings(true)), Box::new(|_| {}), Arc::new(|_| {}), false)
+        });
+        // Plusieurs interrogations : l'ouverture du contenu se fait en arrière-plan.
+        for _ in 0..10 {
+            let h = host.clone();
+            let r = within("état du contenu", move || h.handle(Request::ContentStatus));
+            assert!(matches!(r, Response::Content(_)), "{r:?}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let h = host.clone();
+        within("arrêt de l'hôte", move || h.shutdown());
+    }
+
+    /// Premier contact de l'interface : activer le contenu par `SetSettings` ne bloque pas l'hôte.
+    #[test]
+    fn enabling_content_does_not_deadlock() {
+        let data = tempfile::tempdir().unwrap();
+        let paths = Paths { config: data.path().join("cfg"), data: data.path().join("data") };
+        let host = Host::start_with(paths, Some(content_settings(false)), Box::new(|_| {}), Arc::new(|_| {}), false);
+        let h = host.clone();
+        let r = within("activation du contenu", move || h.handle(Request::SetSettings(content_settings(true))));
+        assert!(matches!(r, Response::Ok), "{r:?}");
+        let h = host.clone();
+        let r = within("état du contenu", move || h.handle(Request::ContentStatus));
+        let Response::Content(c) = r else { panic!("{r:?}") };
+        assert!(c.enabled);
+        let h = host.clone();
+        within("arrêt de l'hôte", move || h.shutdown());
+    }
 }

@@ -94,6 +94,7 @@ class AppStore {
       if (s.connected) {
         api.indexStatus().then((st) => (this.status = st)).catch(() => {});
         api.settingsGet().then((x) => (this.settings = x)).catch(() => {});
+        api.volumes().then((v) => (this.volumes = v)).catch(() => {});
       }
     });
     on<ShortcutError[]>('shortcut-errors', (e) => {

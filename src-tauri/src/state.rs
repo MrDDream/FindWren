@@ -5,7 +5,9 @@ use std::sync::Arc;
 
 use findwren_core::config::{EngineSettings, Paths, Settings};
 use findwren_core::{IndexStatus, Row};
-use findwren_host::{ContentStatus, DupesSnapshot, Event, Host, Request, Response, SearchRequest, SearchResponse};
+use findwren_host::{
+    Client, ContentStatus, DupesSnapshot, Event, Host, Request, Response, SearchRequest, SearchResponse,
+};
 use parking_lot::{Mutex, RwLock};
 use tauri::{AppHandle, Emitter};
 
@@ -77,37 +79,42 @@ impl AppState {
                     let _ = app.emit("service-state", s);
                 })
             };
-            // Après une reconnexion (service redémarré), les recherches affichées sont relancées.
-            let on_reconnect: Arc<dyn Fn() + Send + Sync> = {
-                let app = app.clone();
-                Arc::new(move || {
+            // À chaque connexion (la première, puis après un redémarrage du service) : synchronisation
+            // des paramètres, puis relance des recherches affichées. Appelé hors du thread principal.
+            let on_connect: crate::backend::OnConnect = {
+                let (app, settings, file, paths) = (app.clone(), settings.clone(), file.clone(), paths.clone());
+                Arc::new(move |client: &Client, fresh: bool| {
+                    if fresh {
+                        // Premier contact avec le service : il reprend les volumes et exclusions de
+                        // l'interface, et l'ancien index propre à l'utilisateur n'a plus lieu d'être.
+                        let engine = settings.read().engine_part();
+                        if let Err(e) = client.call(Request::SetSettings(engine)) {
+                            log::warn!("transmission des paramètres au service : {e}");
+                        }
+                        for old in [paths.index_dir(), paths.content_dir()] {
+                            let _ = std::fs::remove_dir_all(old);
+                        }
+                        let _ = std::fs::remove_file(paths.hashes_file());
+                    } else {
+                        match client.call(Request::GetSettings) {
+                            Ok(Response::Settings(e)) => {
+                                let full = {
+                                    let mut s = settings.write();
+                                    s.set_engine_part(e);
+                                    let _ = s.save(&file);
+                                    s.clone()
+                                };
+                                let _ = app.emit("settings-changed", full);
+                            }
+                            Ok(other) => log::warn!("paramètres du service : réponse inattendue {other:?}"),
+                            Err(e) => log::warn!("paramètres du service : {e}"),
+                        }
+                    }
                     let _ = app.emit("index-changed", ());
                 })
             };
-            let (backend, fresh) = Backend::remote(on_event, on_state, on_reconnect);
-            match fresh {
-                // Premier contact avec le service : il reprend les volumes et exclusions de l'interface,
-                // et l'ancien index propre à l'utilisateur n'a plus lieu d'être.
-                Some(true) => {
-                    let engine = settings.read().engine_part();
-                    if let Err(e) = backend.call(Request::SetSettings(engine)) {
-                        log::warn!("transmission des paramètres au service : {e}");
-                    }
-                    for old in [paths.index_dir(), paths.content_dir()] {
-                        let _ = std::fs::remove_dir_all(old);
-                    }
-                    let _ = std::fs::remove_file(paths.hashes_file());
-                }
-                Some(false) => {
-                    if let Ok(Response::Settings(e)) = backend.call(Request::GetSettings) {
-                        let mut s = settings.write();
-                        s.set_engine_part(e);
-                        let _ = s.save(&file);
-                    }
-                }
-                None => log::warn!("service FindWren injoignable, nouvelle tentative en arrière-plan"),
-            }
-            backend
+            log::info!("mode service : connexion au service FindWren en arrière-plan");
+            Backend::remote(on_event, on_state, on_connect)
         } else {
             let save: findwren_host::host::SaveSettings = {
                 let (settings, file) = (settings.clone(), file.clone());

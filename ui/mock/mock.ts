@@ -250,7 +250,7 @@ mockIPC(
       case 'shortcut_errors':
         return [];
       case 'service_state':
-        return { mode: 'service', connected: true, installed: true };
+        return { mode: 'service', connected: true, connecting: false, installed: true };
       case 'export_results':
         return (results.get(a.tab as string) ?? []).length;
       case 'copy_files':

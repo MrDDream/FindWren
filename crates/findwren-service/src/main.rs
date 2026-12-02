@@ -35,10 +35,25 @@ fn init_log(paths: &Paths, to_file: bool) {
     let _ = b.try_init();
 }
 
+/// Les paniques (dans n'importe quel thread) sont écrites dans le journal, avec la pile d'appels :
+/// sans cela, un thread du service qui s'arrête ne laisse aucune trace.
+fn install_panic_hook() {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let thread = std::thread::current();
+        let name = thread.name().unwrap_or("sans nom");
+        let bt = std::backtrace::Backtrace::force_capture();
+        log::error!("panique dans le thread « {name} » : {info}\n{bt}");
+        default(info);
+    }));
+}
+
 /// Démarre l'hôte et le serveur ; renvoie une fonction d'arrêt.
 fn start_host(paths: Paths, name: &str) -> anyhow::Result<impl FnOnce()> {
+    log::info!("hôte : chargement des paramètres");
     let settings_file = paths.engine_file();
     let settings = EngineSettings::load(&settings_file);
+    log::info!("hôte : démarrage ({})", if settings.is_some() { "paramètres trouvés" } else { "premier démarrage" });
     let bc = Broadcaster::new();
     let save = {
         let f = settings_file.clone();
@@ -49,6 +64,7 @@ fn start_host(paths: Paths, name: &str) -> anyhow::Result<impl FnOnce()> {
         })
     };
     let host = Host::start(paths, settings, save, bc.emitter());
+    log::info!("hôte : lancement du serveur");
     let stop = Arc::new(AtomicBool::new(false));
     let server = {
         let (host, bc, stop, name) = (host.clone(), bc.clone(), stop.clone(), name.to_owned());
@@ -71,6 +87,7 @@ fn start_host(paths: Paths, name: &str) -> anyhow::Result<impl FnOnce()> {
 fn console() -> anyhow::Result<()> {
     let paths = if cfg!(windows) { Paths::service_paths() } else { Paths::default_paths() };
     init_log(&paths, false);
+    install_panic_hook();
     let name = std::env::var("FINDWREN_SOCKET").unwrap_or_else(|_| SOCKET_NAME.to_owned());
     let stop = start_host(paths, &name)?;
     log::info!("service en console : Entrée pour arrêter");
@@ -117,7 +134,7 @@ mod win {
     use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
     use windows_service::{define_windows_service, service_dispatcher};
 
-    use super::{init_log, start_host, SERVICE_NAME};
+    use super::{init_log, install_panic_hook, start_host, SERVICE_NAME};
 
     const SERVICE_TYPE: ServiceType = ServiceType::OWN_PROCESS;
 
@@ -170,7 +187,10 @@ mod win {
     fn wait_for(service: &windows_service::service::Service, state: ServiceState) -> anyhow::Result<()> {
         let t0 = Instant::now();
         while service.query_status()?.current_state != state {
-            anyhow::ensure!(t0.elapsed() < Duration::from_secs(30), "délai dépassé");
+            anyhow::ensure!(
+                t0.elapsed() < Duration::from_secs(30),
+                "le service FindWren n'a pas atteint l'état {state:?} en 30 s"
+            );
             std::thread::sleep(Duration::from_millis(250));
         }
         Ok(())
@@ -218,6 +238,7 @@ mod win {
     fn service_main(_args: Vec<OsString>) {
         let paths = Paths::service_paths();
         init_log(&paths, true);
+        install_panic_hook();
         if let Err(e) = run_service(paths) {
             log::error!("service : {e:#}");
         }
@@ -246,18 +267,24 @@ mod win {
             _ => ServiceControlHandlerResult::NotImplemented,
         };
         let handle = service_control_handler::register(SERVICE_NAME, handler)?;
-        handle.set_service_status(status(
-            ServiceState::StartPending,
-            ServiceControlAccept::empty(),
-            Duration::from_secs(10),
-        ))?;
-        let stop = start_host(paths, super::SOCKET_NAME)?;
+        // « En cours d'exécution » est signalé tout de suite : le chargement de l'index se fait en
+        // arrière-plan, et le gestionnaire de services n'a pas à attendre (ni `start` à expirer).
         handle.set_service_status(status(
             ServiceState::Running,
             ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN,
             Duration::default(),
         ))?;
-        log::info!("service démarré");
+        log::info!("service démarré (version {})", env!("CARGO_PKG_VERSION"));
+        let stop = match start_host(paths, super::SOCKET_NAME) {
+            Ok(stop) => stop,
+            Err(e) => {
+                let mut st = status(ServiceState::Stopped, ServiceControlAccept::empty(), Duration::default());
+                st.exit_code = ServiceExitCode::ServiceSpecific(1);
+                let _ = handle.set_service_status(st);
+                return Err(e);
+            }
+        };
+        log::info!("service prêt");
         let _ = rx.recv();
         // L'enregistrement de l'index peut prendre quelques secondes.
         handle.set_service_status(status(

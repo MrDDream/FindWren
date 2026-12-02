@@ -83,9 +83,12 @@ impl Host {
                 EngineEvent::Changed => emit2(Event::Changed),
             }),
         );
+        let t0 = Instant::now();
+        let hash_cache = HashCache::load(&paths.hashes_file());
+        log::info!("hôte : cache d'empreintes chargé en {:?}", t0.elapsed());
         let host = Arc::new(Host {
             engine,
-            hash_cache: Mutex::new(HashCache::load(&paths.hashes_file())),
+            hash_cache: Mutex::new(hash_cache),
             paths,
             settings: RwLock::new(settings.clone()),
             save_settings,
@@ -104,7 +107,13 @@ impl Host {
             (host.save_settings)(&settings);
         }
         if settings.index_content {
-            host.set_content_enabled(true);
+            // L'ouverture de l'index de contenu (Tantivy) peut être lente : hors du démarrage.
+            let h = host.clone();
+            let _ = std::thread::Builder::new().name("findwren-contenu-ouverture".into()).spawn(move || {
+                log::info!("contenu : ouverture");
+                h.set_content_enabled(true);
+                log::info!("contenu : ouvert");
+            });
         }
         // Doublons calculés en tâche de fond une fois l'index prêt.
         if settings.compute_hashes {
@@ -126,6 +135,7 @@ impl Host {
         if discover {
             host.watch_drives();
         }
+        log::info!("hôte : démarré");
         host
     }
 
@@ -474,7 +484,10 @@ impl Host {
             self.emit_content();
             return;
         }
-        let ci = match self.content.read().clone() {
+        // Le verrou de lecture doit être relâché AVANT le `match` : un garde temporaire dans
+        // l'expression examinée vit jusqu'à la fin du `match`, et l'écriture plus bas s'y bloquerait.
+        let current = self.content.read().clone();
+        let ci = match current {
             Some(ci) => ci,
             None => match ContentIndex::open(&self.paths.content_dir()) {
                 Ok(ci) => {

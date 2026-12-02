@@ -3,6 +3,7 @@
 mod backend;
 mod commands;
 mod fileops;
+mod logging;
 mod shell;
 mod shortcuts;
 mod state;
@@ -87,7 +88,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
 }
 
 pub fn run() {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    logging::init();
     let start_hidden = std::env::args().any(|a| a == "--hidden");
 
     let app = tauri::Builder::default()
@@ -140,6 +141,7 @@ pub fn run() {
         })
         .setup(move |app| {
             let handle = app.handle().clone();
+            log::info!("démarrage : liaison avec le moteur");
             let state = AppState::start(handle.clone());
             app.manage(state.clone());
             state.register_shortcuts();
@@ -153,6 +155,7 @@ pub fn run() {
             if !start_hidden {
                 show_main(&handle);
             }
+            log::info!("démarrage terminé{}", if start_hidden { " (fenêtre cachée)" } else { "" });
             Ok(())
         })
         .on_window_event(|window, event| match event {
@@ -217,8 +220,14 @@ pub fn run() {
             commands::show_main,
             commands::quit_app,
         ])
-        .build(tauri::generate_context!())
-        .expect("échec du démarrage de FindWren");
+        .build(tauri::generate_context!());
+    let app = match app {
+        Ok(app) => app,
+        Err(e) => {
+            logging::fatal(&format!("démarrage impossible : {e}"));
+            std::process::exit(1);
+        }
+    };
 
     app.run(|app, event| {
         if let RunEvent::Exit = event {

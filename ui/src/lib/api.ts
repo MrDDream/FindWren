@@ -174,6 +174,8 @@ export interface ServiceState {
   /** `service` : moteur dans le service Windows ; `local` : moteur intégré à l'application. */
   mode: 'service' | 'local';
   connected: boolean;
+  /** Première connexion au service en cours (juste après le lancement). */
+  connecting: boolean;
   installed: boolean;
 }
 
