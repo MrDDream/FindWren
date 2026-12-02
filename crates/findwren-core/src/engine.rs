@@ -76,6 +76,10 @@ pub struct Engine {
     status: Mutex<IndexStatus>,
     emit: Emit,
     exclusions: RwLock<Arc<Exclusions>>,
+    /// Dossiers de FindWren seuls : leurs créations suivies en temps réel ne sont pas ajoutées à
+    /// l'index (vignettes, segments de l'index de contenu…), pour que le compte reste stable.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    own_data: Exclusions,
     workers: Mutex<Vec<Worker>>,
     dirty: AtomicBool,
     loaded: AtomicBool,
@@ -138,9 +142,26 @@ enum NtfsExit {
     Offline,
 }
 
+/// Exclusions de l'utilisateur, plus les dossiers de FindWren lui-même (index, contenu, journaux,
+/// et le cache de vignettes de chaque utilisateur) : sans cela, chaque vignette créée ou segment
+/// d'index écrit ajoutait une entrée et relançait les recherches affichées.
+pub fn with_own_data(paths: &Paths, list: &[crate::exclusions::Exclusion]) -> Vec<crate::exclusions::Exclusion> {
+    use crate::exclusions::Exclusion;
+    let mut all = list.to_vec();
+    for dir in [&paths.data, &paths.config] {
+        if let Some(d) = dir.to_str() {
+            all.push(Exclusion::guess(d));
+        }
+    }
+    all.push(Exclusion::guess(r"**\AppData\Local\FindWren"));
+    all
+}
+
 impl Engine {
     /// Démarre le moteur : charge l'index enregistré puis lance l'indexation des volumes.
     pub fn start(paths: Paths, settings: &Settings, emit: Emit) -> Arc<Engine> {
+        let exclusions = Exclusions::new(&with_own_data(&paths, &settings.exclusions));
+        let own_data = Exclusions::new(&with_own_data(&paths, &[]));
         let engine = Arc::new(Engine {
             index: Arc::new(RwLock::new(Index::new())),
             paths,
@@ -153,7 +174,8 @@ impl Engine {
                 admin: cfg!(not(windows)),
             }),
             emit,
-            exclusions: RwLock::new(Arc::new(Exclusions::new(&settings.exclusions))),
+            exclusions: RwLock::new(Arc::new(exclusions)),
+            own_data,
             workers: Mutex::new(Vec::new()),
             dirty: AtomicBool::new(false),
             loaded: AtomicBool::new(false),
@@ -344,7 +366,7 @@ impl Engine {
     /// Recalcule les exclusions si elles ont changé. Le gros du calcul (chemins de millions
     /// d'entrées) se fait sous verrou de lecture : les recherches continuent pendant ce temps.
     fn update_exclusions(&self, list: &[crate::exclusions::Exclusion]) {
-        let new_ex = Arc::new(Exclusions::new(list));
+        let new_ex = Arc::new(Exclusions::new(&with_own_data(&self.paths, list)));
         if format!("{:?}", *self.exclusions.read()) == format!("{new_ex:?}") {
             return;
         }
@@ -939,6 +961,10 @@ impl Engine {
                     };
                     let mut fl = flags_of_attrs(r.attrs);
                     let known = renaming.remove(&r.frn).filter(|&i| !v.is_deleted(i)).or_else(|| v.idx_of_frn(r.frn));
+                    // Fichier créé dans les dossiers de FindWren (vignette…) : ignoré.
+                    if known.is_none() && self.own_data.covers(&v.path(p)) {
+                        continue;
+                    }
                     let i = match known {
                         Some(i) => {
                             if v.parent(i) != p || v.name(i) != r.name {
@@ -1067,6 +1093,17 @@ impl Drop for Engine {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn own_data_is_excluded() {
+        let base = std::path::PathBuf::from(r"C:\ProgramData\FindWren");
+        let paths = Paths { config: base.clone(), data: base };
+        let ex = Exclusions::new(&with_own_data(&paths, &[]));
+        assert!(ex.covers(r"C:\Users\moi\AppData\Local\FindWren\thumbs\ab12.jpg"));
+        assert!(ex.covers(r"C:\ProgramData\FindWren\contenu\meta.json"));
+        assert!(!ex.covers(r"C:\Users\moi\Documents\FindWren.txt"));
+        assert!(!ex.covers(r"C:\ProgramData\FindWrenAutre\a.txt"));
+    }
 
     fn engine_on(dir: &Path, data: &Path) -> (Arc<Engine>, Paths, Arc<AtomicUsize>) {
         let paths = Paths { config: data.join("cfg"), data: data.join("data") };
