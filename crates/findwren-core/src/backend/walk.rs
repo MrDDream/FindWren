@@ -88,12 +88,25 @@ fn walk_pool() -> &'static rayon::ThreadPool {
 
 /// Analyse `root` et construit la table du volume. Échoue si la racine elle-même est illisible.
 pub fn scan(root: &Path, info: VolumeInfo, opts: &ScanOptions) -> std::io::Result<ScanOutput> {
-    let meta = std::fs::metadata(root)?;
-    if !meta.is_dir() {
-        return Err(std::io::Error::other("la racine n'est pas un dossier"));
+    // Racine d'un serveur (`\\NAS`) : ses dossiers partagés tiennent lieu de sous-dossiers.
+    let shares = match crate::netshare::server_root(&root.to_string_lossy()) {
+        Some(server) => {
+            let list = crate::netshare::list_shares(&server).map_err(std::io::Error::other)?;
+            if list.is_empty() {
+                return Err(std::io::Error::other("aucun dossier partagé visible sur ce serveur"));
+            }
+            Some(list)
+        }
+        None => None,
+    };
+    if shares.is_none() {
+        let meta = std::fs::metadata(root)?;
+        if !meta.is_dir() {
+            return Err(std::io::Error::other("la racine n'est pas un dossier"));
+        }
+        // La racine doit pouvoir être listée : sinon le résultat serait vide et remplacerait un bon index.
+        std::fs::read_dir(root)?;
     }
-    // La racine doit pouvoir être listée : sinon le résultat serait vide et remplacerait un bon index.
-    std::fs::read_dir(root)?;
     let listings: Mutex<Vec<Listing>> = Mutex::new(Vec::new());
     let next_tmp = AtomicU32::new(2); // 1 = racine
     let seen = AtomicUsize::new(0);
@@ -157,7 +170,35 @@ pub fn scan(root: &Path, info: VolumeInfo, opts: &ScanOptions) -> std::io::Resul
     }
 
     let ctx: Ctx = (&listings, &next_tmp, &seen, &failed, opts);
-    walk_pool().install(|| rayon::scope(|s| visit(s, root.to_path_buf(), 1, &ctx)));
+    walk_pool().install(|| {
+        rayon::scope(|s| match &shares {
+            None => visit(s, root.to_path_buf(), 1, &ctx),
+            Some(list) => {
+                let mut entries = Vec::new();
+                let mut subdirs = Vec::new();
+                for name in list {
+                    // Chemin formé à la main : `Path::join` sur un `\\serveur` sans partage est ambigu.
+                    let path = std::path::PathBuf::from(format!(
+                        "{}\\{name}",
+                        root.to_string_lossy().trim_end_matches(['\\', '/'])
+                    ));
+                    if opts.exclusions.matches(&path.to_string_lossy()) {
+                        continue;
+                    }
+                    let md = std::fs::metadata(&path).ok();
+                    let mtime = md.as_ref().map_or(0, |m| unix_secs(m.modified()));
+                    let tmp = next_tmp.fetch_add(1, Ordering::Relaxed);
+                    entries.push(RawEntry { name: name.clone(), flags: flag::DIR, size: 0, mtime, ctime: mtime, tmp });
+                    subdirs.push((path, tmp));
+                }
+                listings.lock().push(Listing { parent_tmp: 1, entries });
+                let ctx = &ctx;
+                for (p, t) in subdirs {
+                    s.spawn(move |s| visit(s, p, t, ctx));
+                }
+            }
+        })
+    });
     if opts.cancel.load(Ordering::Relaxed) {
         return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "analyse annulée"));
     }

@@ -27,6 +27,31 @@ pub fn share_root(path: &str) -> Option<String> {
     Some(format!(r"\\{server}\{share}"))
 }
 
+/// `\\serveur` d'un chemin qui ne désigne que le serveur (`\\192.168.1.2\`) : tous ses partages
+/// sont alors indexés. `None` si le chemin contient un partage, ou n'est pas UNC.
+pub fn server_root(path: &str) -> Option<String> {
+    let rest = path.strip_prefix(r"\\").or_else(|| path.strip_prefix("//"))?;
+    let mut parts = rest.split(['\\', '/']).filter(|s| !s.is_empty());
+    let server = parts.next()?;
+    if parts.next().is_some() || server == "?" || server == "." {
+        return None;
+    }
+    Some(format!(r"\\{server}"))
+}
+
+/// `\\serveur` de n'importe quel chemin UNC.
+fn server_of(path: &str) -> Option<String> {
+    let rest = path.strip_prefix(r"\\").or_else(|| path.strip_prefix("//"))?;
+    let server = rest.split(['\\', '/']).find(|s| !s.is_empty())?;
+    (server != "?" && server != ".").then(|| format!(r"\\{server}"))
+}
+
+/// Cible de connexion et clé des identifiants : `\\serveur\partage`, ou `\\serveur` pour un
+/// serveur entier.
+pub fn cred_target(path: &str) -> Option<String> {
+    share_root(path).or_else(|| server_root(path))
+}
+
 /// Clé de rangement d'un partage (insensible à la casse).
 fn key_of(share: &str) -> String {
     share.to_lowercase()
@@ -91,6 +116,11 @@ impl Credentials {
                 None
             }
         }
+    }
+
+    /// Identifiants à utiliser pour ce chemin : ceux du partage, sinon ceux du serveur entier.
+    pub fn find(&self, path: &str) -> Option<(String, String)> {
+        share_root(path).and_then(|s| self.get(&s)).or_else(|| server_of(path).and_then(|s| self.get(&s)))
     }
 
     /// Partages enregistrés et leur identifiant (sans mot de passe).
@@ -174,7 +204,10 @@ pub fn connect(share: &str, user: &str, password: &str) -> Result<(), String> {
         return Ok(());
     }
     let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
-    let mut remote = wide(share);
+    // Serveur entier : la session ouverte sur IPC$ vaut pour tous ses partages.
+    let target =
+        if server_root(share).is_some() { format!(r"{}\IPC$", share.trim_end_matches('\\')) } else { share.to_owned() };
+    let mut remote = wide(&target);
     let (pw, us) = (wide(password), wide(user));
     let res =
         NETRESOURCEW { dwType: RESOURCETYPE_DISK, lpRemoteName: PWSTR(remote.as_mut_ptr()), ..Default::default() };
@@ -205,7 +238,7 @@ pub fn connect(_share: &str, _user: &str, _password: &str) -> Result<(), String>
 /// l'utilisateur, a besoin du chemin complet). `None` pour un emplacement local.
 /// À appeler dans la session de l'utilisateur (là où le lecteur est mappé).
 pub fn network_path(path: &str) -> Option<String> {
-    if share_root(path).is_some() {
+    if share_root(path).is_some() || server_root(path).is_some() {
         return Some(path.trim_end_matches(['\\', '/']).to_owned());
     }
     mapped_to_unc(path)
@@ -237,9 +270,66 @@ fn mapped_to_unc(_path: &str) -> Option<String> {
     None
 }
 
+/// Dossiers partagés d'un serveur (`\\serveur`), sans les partages d'administration (`C$`, `IPC$`…).
+#[cfg(windows)]
+pub fn list_shares(server: &str) -> Result<Vec<String>, String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::NetworkManagement::NetManagement::{NetApiBufferFree, MAX_PREFERRED_LENGTH};
+    use windows::Win32::Storage::FileSystem::{NetShareEnum, SHARE_INFO_1, STYPE_DISKTREE, STYPE_MASK, STYPE_SPECIAL};
+    let name: Vec<u16> = server.trim_end_matches('\\').encode_utf16().chain(Some(0)).collect();
+    let mut buf: *mut u8 = std::ptr::null_mut();
+    let (mut read, mut total) = (0u32, 0u32);
+    let rc =
+        unsafe { NetShareEnum(PCWSTR(name.as_ptr()), 1, &mut buf, MAX_PREFERRED_LENGTH, &mut read, &mut total, None) };
+    let mut out = Vec::new();
+    if rc == 0 && !buf.is_null() {
+        let items = unsafe { std::slice::from_raw_parts(buf as *const SHARE_INFO_1, read as usize) };
+        for it in items {
+            let t = it.shi1_type.0;
+            if t & STYPE_MASK.0 != STYPE_DISKTREE.0 || t & STYPE_SPECIAL.0 != 0 {
+                continue;
+            }
+            let n = unsafe { it.shi1_netname.to_string() }.unwrap_or_default();
+            if !n.is_empty() && !n.ends_with('$') {
+                out.push(n);
+            }
+        }
+    }
+    if !buf.is_null() {
+        unsafe { NetApiBufferFree(Some(buf as *const _)) };
+    }
+    if rc != 0 {
+        return Err(error_message(rc));
+    }
+    out.sort_by_key(|s| s.to_lowercase());
+    Ok(out)
+}
+
+#[cfg(not(windows))]
+pub fn list_shares(_server: &str) -> Result<Vec<String>, String> {
+    Err("La liste des partages d'un serveur n'est disponible que sous Windows".into())
+}
+
+/// Comme [`list_shares`], abandonné au bout de `timeout` (serveur éteint).
+pub fn list_shares_timeout(server: &str, timeout: std::time::Duration) -> Result<Vec<String>, String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let s = server.to_owned();
+    std::thread::Builder::new()
+        .name("findwren-partages".into())
+        .spawn(move || {
+            let _ = tx.send(list_shares(&s));
+        })
+        .map_err(|e| e.to_string())?;
+    rx.recv_timeout(timeout).unwrap_or_else(|_| Err("Le serveur ne répond pas".into()))
+}
+
 /// Le dossier est-il lisible ? Erreur explicite sinon. `timeout` : un serveur éteint peut faire
 /// attendre Windows plusieurs dizaines de secondes.
 pub fn check_access(path: &str, timeout: std::time::Duration) -> Result<(), String> {
+    if let Some(server) = server_root(path) {
+        let shares = list_shares_timeout(&server, timeout)?;
+        return if shares.is_empty() { Err("Aucun dossier partagé visible sur ce serveur".into()) } else { Ok(()) };
+    }
     let (tx, rx) = std::sync::mpsc::channel();
     let p = path.to_owned();
     std::thread::Builder::new()
@@ -280,6 +370,30 @@ mod tests {
         assert_eq!(share_root(r"\\?\C:\Users"), None);
         assert_eq!(network_path(r"\\NAS\docker\").as_deref(), Some(r"\\NAS\docker"));
         assert_eq!(network_path(r"/home/moi"), None);
+        assert_eq!(network_path(r"\\192.168.1.2\").as_deref(), Some(r"\\192.168.1.2"));
+    }
+
+    #[test]
+    fn server_roots() {
+        assert_eq!(server_root(r"\\192.168.1.2\").as_deref(), Some(r"\\192.168.1.2"));
+        assert_eq!(server_root(r"\\NAS").as_deref(), Some(r"\\NAS"));
+        assert_eq!(server_root(r"\\NAS\docker"), None);
+        assert_eq!(server_root(r"C:\"), None);
+        assert_eq!(cred_target(r"\\NAS\docker\a").as_deref(), Some(r"\\NAS\docker"));
+        assert_eq!(cred_target(r"\\NAS\").as_deref(), Some(r"\\NAS"));
+    }
+
+    /// Identifiants d'un serveur entier : valables pour tous ses partages.
+    #[test]
+    fn server_credentials_cover_shares() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("identifiants.json");
+        let mut c = Credentials::load(&f);
+        c.set(r"\\192.168.1.2", "moi", "pw").unwrap();
+        assert_eq!(c.find(r"\\192.168.1.2\docker\x").map(|x| x.0).as_deref(), Some("moi"));
+        c.set(r"\\192.168.1.2\photos", "autre", "pw2").unwrap();
+        assert_eq!(c.find(r"\\192.168.1.2\photos").map(|x| x.0).as_deref(), Some("autre"));
+        assert_eq!(c.find(r"\\autre\docker"), None);
     }
 
     #[test]
@@ -331,6 +445,12 @@ mod tests {
         assert_eq!(connect(&share, &user, "mauvais-mot-de-passe"), Err(error_message(1326)));
         connect(&share, &user, &pw).unwrap();
         check_access(&share, std::time::Duration::from_secs(20)).unwrap();
+        // Serveur entier : le partage de test fait partie de la liste.
+        let server = server_of(&share).unwrap();
+        let shares = list_shares(&server).unwrap();
+        assert!(shares.iter().any(|s| share.to_lowercase().ends_with(&s.to_lowercase())), "{shares:?}");
+        assert!(!shares.iter().any(|s| s.ends_with('$')));
+        connect(&server, &user, &pw).unwrap();
         // Reconnexion avec les mêmes identifiants : sans erreur.
         connect(&share, &user, &pw).unwrap();
     }

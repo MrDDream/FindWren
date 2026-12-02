@@ -126,6 +126,10 @@ pub fn dir_exists(path: &str, timeout: Duration) -> Option<bool> {
 }
 
 fn is_present(path: &str) -> bool {
+    // Racine d'un serveur : présente si ses partages se listent.
+    if crate::netshare::server_root(path).is_some() {
+        return crate::netshare::list_shares_timeout(path, Duration::from_secs(10)).is_ok_and(|l| !l.is_empty());
+    }
     dir_exists(path, Duration::from_secs(10)) == Some(true)
 }
 
@@ -572,7 +576,7 @@ impl Engine {
     /// Ouvre la connexion au partage avec l'identifiant enregistré pour lui, s'il y en a un.
     fn connect_share(&self, share: &str) {
         let creds = crate::netshare::Credentials::load(&self.paths.credentials_file());
-        if let Some((user, password)) = creds.get(share) {
+        if let Some((user, password)) = creds.find(share) {
             if let Err(e) = crate::netshare::connect(share, &user, &password) {
                 log::warn!("{share} : {e}");
             }
@@ -701,7 +705,7 @@ impl Engine {
         let mut present = false;
         let mut force = false;
         // Partage réseau : connexion avec les identifiants enregistrés avant chaque vérification.
-        let share = crate::netshare::share_root(&root);
+        let share = crate::netshare::cred_target(&root);
         loop {
             if let Some(sh) = &share {
                 self.connect_share(sh);

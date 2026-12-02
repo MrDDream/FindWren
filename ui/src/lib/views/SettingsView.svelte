@@ -34,7 +34,7 @@
   /** Partages ayant un identifiant enregistré. */
   let shares = $state<ShareCred[]>([]);
   /** Boîte « emplacement réseau » ouverte. */
-  let shareDlg = $state<{ path: string; user: string; editing: boolean } | null>(null);
+  let shareDlg = $state<{ path: string; user: string; label: string; editing: boolean } | null>(null);
 
   $effect(() => {
     api.appInfo().then((i) => (info = i)).catch(() => {});
@@ -59,10 +59,15 @@
   function loadShares() {
     api.sharesList().then((l) => (shares = l)).catch(() => {});
   }
-  /** `\\serveur\partage` d'un chemin réseau. */
-  const shareRoot = (key: string) => key.match(/^\\\\[^\\]+\\[^\\]+/)?.[0] ?? null;
+  /** `\\serveur\partage` d'un chemin réseau, ou `\\serveur` pour un serveur entier. */
+  const shareRoot = (key: string) => key.match(/^\\\\[^\\]+\\[^\\]+/)?.[0] ?? key.match(/^\\\\[^\\]+$/)?.[0] ?? null;
+  const serverOf = (key: string) => key.match(/^\\\\[^\\]+/)?.[0] ?? null;
   const isNetwork = (v: VolumeConfig) => v.kind === 'network' || v.key.startsWith('\\\\');
-  const shareUser = (v: VolumeConfig) => shares.find((x) => x.share.toLowerCase() === shareRoot(v.key)?.toLowerCase())?.user ?? '';
+  /** Identifiant utilisé : celui du partage, sinon celui du serveur entier. */
+  function shareUser(v: VolumeConfig): string {
+    const find = (k: string | null) => (k ? shares.find((x) => x.share.toLowerCase() === k.toLowerCase())?.user : undefined);
+    return find(shareRoot(v.key)) ?? find(serverOf(v.key)) ?? '';
+  }
 
   /** Intervalles proposés entre deux analyses (minutes ; 0 = jamais en dehors du démarrage). */
   const INTERVALS = [
@@ -100,20 +105,23 @@
     }
   }
 
-  function addNetwork(path: string, user: string) {
-    const editing = shareDlg?.editing;
+  function addNetwork(path: string, user: string, label: string) {
+    const d = shareDlg;
     shareDlg = null;
     loadShares();
-    if (editing) {
-      store.toast("Identifiants enregistrés : le partage sera relu d'ici une minute");
+    if (d?.editing) {
+      edit((n) => {
+        const v = n.volumes.find((x) => x.key === d.path);
+        if (v) v.label = label;
+      });
+      store.toast(user !== d.user ? "Emplacement enregistré : le partage sera relu d'ici une minute" : 'Emplacement enregistré');
       return;
     }
     if (s?.volumes.some((v) => v.key.toLowerCase() === path.toLowerCase())) {
       store.toast('Cet emplacement est déjà indexé', 'error');
       return;
     }
-    const name = path.split('\\').filter(Boolean).join(' · ') || path;
-    edit((n) => n.volumes.push({ key: path, label: name, enabled: true, kind: 'network', fs: 'SMB', rescan_minutes: 60 }));
+    edit((n) => n.volumes.push({ key: path, label: label || path, enabled: true, kind: 'network', fs: 'SMB', rescan_minutes: 60 }));
     store.toast(user ? `${path} ajouté (connexion en tant que ${user})` : `${path} ajouté`);
   }
   function volStatus(v: VolumeConfig) {
@@ -143,7 +151,7 @@
     // souvent, d'un identifiant.
     const net = await api.networkLocation(dir).catch(() => null);
     if (net) {
-      shareDlg = { path: net, user: '', editing: false };
+      shareDlg = { path: net, user: '', label: '', editing: false };
       return;
     }
     if (s?.volumes.some((v) => v.key.toLowerCase() === dir.toLowerCase())) {
@@ -325,7 +333,7 @@
             <section class="card">
               <div class="chead">
                 <h3>Emplacements indexés</h3>
-                <button type="button" class="ghost add" onclick={() => (shareDlg = { path: '', user: '', editing: false })}
+                <button type="button" class="ghost add" onclick={() => (shareDlg = { path: '', user: '', label: '', editing: false })}
                   ><Icon name="server" size={16} />Emplacement réseau</button
                 >
                 <button type="button" class="ghost add" onclick={addLocation}><Icon name="plus" size={16} stroke={2} />Ajouter un emplacement</button>
@@ -356,9 +364,9 @@
                     <button
                       type="button"
                       class="btn icon small"
-                      aria-label="Identifiants de {v.label}"
-                      title="Identifiants du partage"
-                      onclick={() => (shareDlg = { path: v.key, user: shareUser(v), editing: true })}><Icon name="shield" /></button
+                      aria-label="Modifier {v.label}"
+                      title="Nom et identifiants"
+                      onclick={() => (shareDlg = { path: v.key, user: shareUser(v), label: v.label, editing: true })}><Icon name="shield" /></button
                     >
                   {/if}
                   {#if !isDrive(v)}
@@ -540,7 +548,14 @@
 </div>
 
 {#if shareDlg}
-  <ShareDialog path={shareDlg.path} user={shareDlg.user} editing={shareDlg.editing} onclose={() => (shareDlg = null)} ondone={addNetwork} />
+  <ShareDialog
+    path={shareDlg.path}
+    user={shareDlg.user}
+    label={shareDlg.label}
+    editing={shareDlg.editing}
+    onclose={() => (shareDlg = null)}
+    ondone={addNetwork}
+  />
 {/if}
 
 <style>

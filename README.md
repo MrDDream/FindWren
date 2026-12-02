@@ -63,7 +63,8 @@ vers l'Explorateur possible.
   connecté peut voir les **noms** des fichiers des autres (pas leur contenu).
 - Données du service : `%ProgramData%\FindWren` (index, paramètres du moteur, journal `service.log`).
 - **Partages réseau** : le compte système n'a ni vos identifiants réseau ni vos lecteurs mappés.
-  « Paramètres › Indexation › Emplacement réseau » demande le chemin `\\serveur\partage` et, si le
+  « Paramètres › Indexation › Emplacement réseau » demande un nom d'affichage, le chemin
+  `\\serveur\partage` (ou `\\serveur` seul pour indexer tous ses dossiers partagés) et, si le
   NAS en exige un, un identifiant et un mot de passe. Le service vérifie l'accès, puis garde le mot
   de passe chiffré par DPAPI (déchiffrable par le seul compte système) dans
   `%ProgramData%\FindWren\identifiants.json`. Un lecteur mappé (`Z:`) choisi dans « Ajouter un

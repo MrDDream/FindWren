@@ -6,22 +6,26 @@
   let {
     path: initialPath = '',
     user: initialUser = '',
+    label: initialLabel = '',
     editing = false,
     onclose,
     ondone,
   }: {
     path?: string;
     user?: string;
-    /** Emplacement déjà indexé : seul l'identifiant change. */
+    label?: string;
+    /** Emplacement déjà indexé : le chemin ne change plus. */
     editing?: boolean;
     onclose: () => void;
-    ondone: (path: string, user: string) => void;
+    ondone: (path: string, user: string, label: string) => void;
   } = $props();
 
   // svelte-ignore state_referenced_locally
   let path = $state(initialPath);
   // svelte-ignore state_referenced_locally
   let user = $state(initialUser);
+  // svelte-ignore state_referenced_locally
+  let label = $state(initialLabel);
   let password = $state('');
   let busy = $state(false);
   let error = $state<string | null>(null);
@@ -34,16 +38,27 @@
     return () => before?.focus();
   });
 
-  const valid = $derived(/^\\\\[^\\]+\\[^\\]+/.test(path.trim()));
+  // \\serveur\partage[\dossier], ou \\serveur seul : tous ses dossiers partagés.
+  const valid = $derived(/^\\\\[^\\\s]+/.test(path.trim()));
+  /** Nom proposé quand le champ « Nom d'affichage » reste vide. */
+  const defaultLabel = $derived(
+    path
+      .trim()
+      .split('\\')
+      .filter(Boolean)
+      .join(' · '),
+  );
 
   async function submit() {
     if (!valid || busy) return;
     busy = true;
     error = null;
     const p = path.trim().replace(/\\+$/, '');
+    const name = label.trim() || defaultLabel;
     try {
-      await api.shareConnect(p, user.trim(), password);
-      ondone(p, user.trim());
+      // Modification du seul nom : pas besoin de revérifier l'accès.
+      if (!(editing && !password && user.trim() === initialUser)) await api.shareConnect(p, user.trim(), password);
+      ondone(p, user.trim(), name);
     } catch (e) {
       error = String(e);
     } finally {
@@ -80,18 +95,22 @@
         submit();
       }}
     >
-      <h2 id="share-title">{editing ? 'Identifiants du partage' : 'Ajouter un emplacement réseau'}</h2>
+      <h2 id="share-title">{editing ? "Modifier l'emplacement réseau" : 'Ajouter un emplacement réseau'}</h2>
       <label class="field">
         <span>Chemin réseau</span>
         <input
           class="text-input mono"
           bind:this={first}
           bind:value={path}
-          placeholder={'\\\\NAS\\partage ou \\\\192.168.1.10\\photos'}
+          placeholder={'\\\\192.168.1.2 ou \\\\NAS\\partage'}
           spellcheck="false"
           autocomplete="off"
           disabled={editing || busy}
         />
+      </label>
+      <label class="field">
+        <span>Nom d'affichage</span>
+        <input class="text-input" bind:value={label} placeholder={defaultLabel || 'Ex. NAS du salon'} autocomplete="off" disabled={busy} />
       </label>
       <div class="pair">
         <label class="field">
@@ -100,11 +119,18 @@
         </label>
         <label class="field">
           <span>Mot de passe</span>
-          <input class="text-input" type="password" bind:value={password} autocomplete="new-password" disabled={busy} />
+          <input
+            class="text-input"
+            type="password"
+            bind:value={password}
+            autocomplete="new-password"
+            placeholder={editing && initialUser ? 'Inchangé' : ''}
+            disabled={busy}
+          />
         </label>
       </div>
       <p class="hint">
-        L'indexation est faite par le service FindWren, qui n'utilise pas votre session Windows : indiquez le compte du NAS si le partage en demande un (par
+        Un serveur seul (<code>\\192.168.1.2</code>) indexe tous ses dossiers partagés. L'indexation est faite par le service FindWren, qui n'utilise pas votre session Windows : indiquez le compte du NAS si le partage en demande un (par
         exemple <code>moi</code> ou <code>NAS\moi</code>). Le mot de passe est chiffré et ne sert qu'à l'indexation.
       </p>
       {#if error}<p class="error" role="alert">{error}</p>{/if}

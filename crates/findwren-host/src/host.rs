@@ -232,7 +232,7 @@ impl Host {
 
     /// Vérifie l'accès au partage avec ces identifiants, puis les enregistre.
     fn share_connect(&self, path: &str, user: &str, password: &str) -> Result<(), String> {
-        let share = netshare::share_root(path).ok_or(r"Chemin réseau attendu, sous la forme \\serveur\partage")?;
+        let share = netshare::cred_target(path).ok_or(r"Chemin réseau attendu : \\serveur\partage ou \\serveur")?;
         let user = user.trim();
         netshare::connect(&share, user, password)?;
         if let Err(e) = netshare::check_access(path, Duration::from_secs(20)) {
