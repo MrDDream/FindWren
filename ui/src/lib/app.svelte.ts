@@ -1,5 +1,5 @@
 // État global de la fenêtre principale : onglets, paramètres, état de l'index.
-import { api, on, type Filters, type IndexStatus, type ServiceState, type Settings, type ShortcutError, type SideVolume, type SortKey } from './api';
+import { api, on, type ContentStatus, type Filters, type IndexStatus, type ServiceState, type Settings, type ShortcutError, type SideVolume, type SortKey } from './api';
 import { ACCENTS } from './filetypes';
 import { debounce } from './format';
 import { loadKeyboardLayout, shortcutLabel } from './keys';
@@ -38,6 +38,8 @@ class AppStore {
   activeId = $state('');
   settings = $state<Settings | null>(null);
   status = $state<IndexStatus | null>(null);
+  /** Indexation du contenu des documents (travail de fond après l'index des noms). */
+  content = $state<ContentStatus | null>(null);
   volumes = $state<SideVolume[]>([]);
   toasts = $state<Toast[]>([]);
   /** Incrémenté quand l'index change (regroupé), pour relancer les recherches affichées. */
@@ -108,6 +110,8 @@ class AppStore {
     api.volumes().then((v) => (this.volumes = v)).catch(() => {});
 
     on<IndexStatus>('index-status', (s) => (this.status = s));
+    api.contentStatus().then((c) => (this.content = c)).catch(() => {});
+    on<ContentStatus>('content-status', (c) => (this.content = c));
     on('index-changed', () => {
       this.bumpIndex();
       this.refreshVolumes();

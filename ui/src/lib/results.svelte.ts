@@ -24,6 +24,8 @@ export class ResultSet {
   private gen = 0;
   private pages = new Map<number, Row[]>();
   private pending = new Set<number>();
+  /** Dernières pages consultées (les plus récentes en tête) : celles qui sont à l'écran. */
+  private recent: number[] = [];
 
   constructor(public tab: string) {}
 
@@ -39,8 +41,17 @@ export class ResultSet {
         desc: p.desc,
       });
       if (g !== this.gen || r.cancelled) return false;
+      // Les pages affichées sont relues AVANT de remplacer les anciennes : sinon la liste se vide
+      // un instant à chaque relance (frappe, ou index qui change en continu) et clignote.
+      const want = [...new Set([0, ...this.recent])].filter((p) => p * PAGE < r.total);
+      const fresh = await Promise.all(want.map((p) => api.rows(this.tab, p * PAGE, PAGE).catch(() => null)));
+      if (g !== this.gen) return false;
       this.pages.clear();
       this.pending.clear();
+      want.forEach((p, k) => {
+        const rows = fresh[k];
+        if (rows) this.pages.set(p, rows);
+      });
       this.total = r.total;
       this.counts = r.counts ?? {};
       this.elapsed = r.elapsedMs;
@@ -61,6 +72,7 @@ export class ResultSet {
   row(i: number): Row | undefined {
     if (i < 0 || i >= this.total) return undefined;
     const p = Math.floor(i / PAGE);
+    if (this.recent[0] !== p) this.recent = [p, ...this.recent.filter((x) => x !== p)].slice(0, 3);
     const page = this.pages.get(p);
     if (!page) {
       this.load(p);

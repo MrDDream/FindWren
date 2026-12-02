@@ -204,6 +204,9 @@ const dupes = {
 
 const GB = 1024 ** 3;
 mockWindows(location.pathname.includes('launcher') ? 'launcher' : 'main');
+// Vignettes : pas de protocole thumb:// dans le navigateur (l'image échoue, l'icône prend le relais).
+(window as unknown as { __TAURI_INTERNALS__: Record<string, unknown> }).__TAURI_INTERNALS__.convertFileSrc = (p: string, proto = 'asset') =>
+  `${proto}://localhost/${encodeURIComponent(p)}`;
 mockIPC(
   (cmd, args) => {
     const a = (args ?? {}) as Record<string, unknown>;

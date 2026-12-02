@@ -168,6 +168,9 @@
     align-items: center;
   }
   .home > * {
+    /* Sans cela, quand la page dépasse la hauteur de la fenêtre, la colonne flexible écrase ses
+       blocs (barre de recherche aplatie, bouton qui déborde) au lieu de faire défiler. */
+    flex-shrink: 0;
     width: 100%;
     max-width: 760px;
   }

@@ -88,9 +88,14 @@
     if (live.length) parts.push(`${live.join(', ').replace(/, ([^,]*)$/, ' et $1')} suivi${live.length > 1 ? 's' : ''} en temps réel.`);
     if (periodic.length) parts.push(`${periodic.join(', ')} analysé${periodic.length > 1 ? 's' : ''} périodiquement.`);
     if (errors.length) parts.push(`${errors[0].label} : ${errors[0].error ?? 'erreur'}.`);
+    // L'index des noms est complet ; le contenu des documents peut encore être en cours de lecture.
+    const c = store.content;
+    if (c?.enabled && c.running) {
+      parts.push(c.total ? `Contenu des documents : ${fmtNum(c.done)} / ${fmtNum(c.total)}.` : 'Lecture du contenu des documents…');
+    }
     return {
       title: errors.length ? 'Index partiel' : 'Index à jour',
-      text: parts.join(' ') || `${fmtNum(status.entries)} éléments indexés.`,
+      text: [`${fmtNum(status.entries)} éléments indexés.`, ...parts].join(' '),
       color: errors.length ? 'var(--danger)' : 'var(--ok)',
     };
   });
@@ -145,7 +150,7 @@
         <div class="vol-head">
           <Icon name={v.network ? 'server' : v.removable ? 'usb' : 'drive'} size={16} color="var(--text-2)" />
           <span class="ellipsis" style="flex: 1; font-weight: 500">{v.label}</span>
-          {#if v.total}<span class="mono pct">{v.pct} %</span>{/if}
+          {#if v.total}<span class="mono pct" title="Espace disque occupé">{v.pct} % occupé</span>{/if}
         </div>
         {#if v.total}
           <div class="vol-body">
