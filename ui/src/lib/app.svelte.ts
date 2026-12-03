@@ -1,5 +1,5 @@
 // État global de la fenêtre principale : onglets, paramètres, état de l'index.
-import { api, on, type ContentStatus, type Filters, type IndexStatus, type ServiceState, type Settings, type ShortcutError, type SideVolume, type SortKey } from './api';
+import { api, on, type ContentStatus, type Filters, type IndexStatus, type SavedSearch, type ServiceState, type Settings, type ShortcutError, type SideVolume, type SortKey } from './api';
 import { ACCENTS } from './filetypes';
 import { debounce, throttle } from './format';
 import { loadKeyboardLayout, shortcutLabel } from './keys';
@@ -23,6 +23,24 @@ export interface Tab {
 }
 
 export const emptyFilters = (): Filters => ({ types: [], size: null, modified: null, within: null, kind: null });
+
+/** La recherche enregistrée `s` correspond-elle encore à l'onglet (requête et dossier cible) ? */
+export function matchesSaved(s: SavedSearch | undefined, t: Tab): boolean {
+  return !!s && s.query === t.query && (s.filters?.within ?? null) === (t.filters.within ?? null);
+}
+
+/** Enregistre la requête et le dossier cible de l'onglet dans sa recherche enregistrée. */
+export async function updateSaved(t: Tab) {
+  const s = store.settings;
+  if (!s || !t.savedId) return;
+  const next = $state.snapshot(s) as Settings;
+  const x = next.saved.find((y) => y.id === t.savedId);
+  if (!x) return;
+  x.query = t.query;
+  x.filters = { ...emptyFilters(), ...(x.filters ?? {}), within: t.filters.within ?? null };
+  await store.saveSettings(next);
+  store.toast('Recherche enregistrée mise à jour');
+}
 
 let seq = 0;
 const newId = () => `t${Date.now().toString(36)}${(seq++).toString(36)}`;
@@ -169,11 +187,13 @@ class AppStore {
     };
     if (kind === 'captures') {
       const s = this.settings?.saved.find((x) => x.view === 'captures');
-      return { ...base, query: s?.query ?? 'chemin:Captures ext:png;jpg', savedId: s?.id, sort: 'mtime', desc: true, zoom: 150 };
+      const filters = { ...emptyFilters(), ...(s?.filters ?? {}) };
+      return { ...base, query: s?.query ?? 'chemin:Captures ext:png;jpg', filters, savedId: s?.id, sort: 'mtime', desc: true, zoom: 150 };
     }
     if (kind === 'big') {
       const s = this.settings?.saved.find((x) => x.view === 'big');
-      return { ...base, query: s?.query ?? 'taille:>1go', savedId: s?.id, sort: 'size', desc: true };
+      const filters = { ...emptyFilters(), ...(s?.filters ?? {}) };
+      return { ...base, query: s?.query ?? 'taille:>1go', filters, savedId: s?.id, sort: 'size', desc: true };
     }
     if (kind === 'search') return { ...base, sort: 'mtime', desc: true };
     return base;

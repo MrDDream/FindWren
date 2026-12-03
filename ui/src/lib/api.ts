@@ -105,6 +105,8 @@ export interface SavedSearch {
   label: string;
   query: string;
   view: 'search' | 'captures' | 'big' | 'dupes';
+  /** Filtres enregistrés avec la requête (dossier cible « Dans »…). */
+  filters?: Filters | null;
 }
 
 export interface Settings {

@@ -631,7 +631,7 @@ pub fn parse(input: &str, now: Now) -> Query {
 }
 
 /// Filtres choisis dans l'interface (pastilles Type, Taille, Modifié, Dans).
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiFilters {
     pub types: Vec<Category>,

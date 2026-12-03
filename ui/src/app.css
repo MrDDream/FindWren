@@ -359,6 +359,17 @@ kbd {
   margin: 6px 4px;
   background: var(--border);
 }
+/* Choix unique dans un menu (pastilles de filtre). */
+.radio {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  border: 1.5px solid var(--checkbox);
+}
+.radio.on {
+  border: 5px solid var(--accent);
+}
 
 /* ---------- Contrôle segmenté ---------- */
 .seg {

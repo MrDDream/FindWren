@@ -2,15 +2,18 @@
   // Onglet « Doublons » : groupes de copies, sélection automatique, corbeille ou déplacement.
   import { moveTo, reveal, trash } from '../actions';
   import { api, on, type DupesSnapshot, type DupGroup } from '../api';
-  import { store, type Tab } from '../app.svelte';
+  import { matchesSaved, store, updateSaved, type Tab } from '../app.svelte';
   import FileIcon from '../components/FileIcon.svelte';
   import Icon from '../components/Icon.svelte';
+  import WithinPicker from '../components/WithinPicker.svelte';
   import { fmtDate, fmtNum, fmtSize, plural } from '../format';
 
-  // L'onglet n'a pas d'état propre : les doublons sont partagés par toute l'application.
-  let _props: { tab: Tab } = $props();
+  // Les doublons sont partagés par toute l'application ; l'onglet ne garde que le dossier cible.
+  let { tab }: { tab: Tab } = $props();
 
   let snap = $state<DupesSnapshot | null>(null);
+  /** Tous les groupes trouvés, et ceux affichés (au moins une copie dans le dossier cible). */
+  let allGroups = $state<DupGroup[]>([]);
   let groups = $state<DupGroup[]>([]);
   /** Clé « groupe-copie » → cochée (à supprimer). */
   let checked = $state<Record<string, boolean>>({});
@@ -21,12 +24,36 @@
     snap = s;
     mode = s.mode;
     if (full) {
-      groups = s.groups;
-      // En mode « Nom et taille », rien ne prouve que les fichiers sont identiques : aucune
-      // présélection, l'utilisateur coche lui-même.
-      checked = s.mode === 'hash' ? autoSel('old') : {};
+      allGroups = s.groups;
+      applyTarget();
     }
   }
+
+  /** La copie est-elle dans le dossier cible (disque, partage ou dossier) ? */
+  function inTarget(path: string, target: string): boolean {
+    const p = path.toLowerCase().replaceAll('/', '\\');
+    const t = target.toLowerCase().replaceAll('/', '\\').replace(/\\+$/, '');
+    return p === t || p.startsWith(t + '\\');
+  }
+
+  /** Filtre les groupes selon le dossier cible et refait la présélection. */
+  function applyTarget() {
+    const t = tab.filters?.within;
+    groups = t ? allGroups.filter((g) => g.copies.some((c) => inTarget(c.path, t))) : allGroups;
+    // En mode « Nom et taille », rien ne prouve que les fichiers sont identiques : aucune
+    // présélection, l'utilisateur coche lui-même.
+    checked = mode === 'hash' ? autoSel('old') : {};
+  }
+
+  const saved = $derived(store.settings?.saved.find((s) => s.id === tab.savedId));
+  const targetSaved = $derived(!saved || matchesSaved(saved, tab));
+
+  let lastTarget: string | null | undefined = undefined;
+  $effect(() => {
+    const t = tab.filters?.within ?? null;
+    if (lastTarget !== undefined && t !== lastTarget) applyTarget();
+    lastTarget = t;
+  });
 
   $effect(() => {
     refresh(true);
@@ -91,9 +118,10 @@
   function removeDone(done: string[]) {
     if (!done.length) return;
     const set = new Set(done);
-    groups = groups
-      .map((g) => ({ ...g, copies: g.copies.filter((c) => !set.has(c.path)) }))
-      .filter((g) => g.copies.length > 1);
+    const prune = (l: DupGroup[]) =>
+      l.map((g) => ({ ...g, copies: g.copies.filter((c) => !set.has(c.path)) })).filter((g) => g.copies.length > 1);
+    allGroups = prune(allGroups);
+    groups = prune(groups);
     checked = {};
   }
 
@@ -106,6 +134,7 @@
 
   function start(m: 'hash' | 'name') {
     mode = m;
+    allGroups = [];
     groups = [];
     checked = {};
     api.dupesStart(m);
@@ -137,11 +166,19 @@
       {:else}
         <button type="button" class="btn small" onclick={() => start(mode)}><Icon name="refresh" size={15} />Relancer</button>
       {/if}
+      <WithinPicker value={tab.filters?.within} onchange={(w) => store.update(tab.id, { filters: { ...tab.filters, within: w } })} />
+      {#if !targetSaved}
+        <button type="button" class="btn small" title="Retenir ce dossier dans la recherche enregistrée" onclick={() => updateSaved(tab)}
+          ><Icon name="star" size={14} />Enregistrer</button
+        >
+      {/if}
       <span style="flex: 1"></span>
-      <span class="lbl">Sélection auto :</span>
-      <button type="button" class="pill" onclick={() => (checked = autoSel('old'))}>Garder le plus ancien</button>
-      <button type="button" class="pill" onclick={() => (checked = autoSel('new'))}>Garder le plus récent</button>
-      <button type="button" class="pill" onclick={() => (checked = {})}>Tout désélectionner</button>
+      <span class="auto">
+        <span class="lbl">Sélection auto :</span>
+        <button type="button" class="pill" onclick={() => (checked = autoSel('old'))}>Garder le plus ancien</button>
+        <button type="button" class="pill" onclick={() => (checked = autoSel('new'))}>Garder le plus récent</button>
+        <button type="button" class="pill" onclick={() => (checked = {})}>Tout désélectionner</button>
+      </span>
     </div>
 
     {#if snap?.running}
@@ -436,5 +473,10 @@
   }
   .empty .btn {
     margin-top: 10px;
+  }
+  .auto {
+    display: flex;
+    align-items: center;
+    gap: 8px;
   }
 </style>

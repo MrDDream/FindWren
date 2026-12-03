@@ -2,7 +2,7 @@
   // Barre latérale : nouvelle recherche, recherches enregistrées, emplacements, état de l'index.
   import { ask } from '@tauri-apps/plugin-dialog';
   import type { SavedSearch, Settings } from '../api';
-  import { store } from '../app.svelte';
+  import { emptyFilters, store } from '../app.svelte';
   import { fmtNum, fmtSize } from '../format';
   import Icon from './Icon.svelte';
   import Modal from './Modal.svelte';
@@ -10,11 +10,13 @@
   const saved = $derived(store.settings?.saved ?? []);
   const status = $derived(store.status);
 
-  function openSaved(s: { id: string; view: string; query: string; label: string }) {
-    if (s.view === 'captures') store.open('captures', { savedId: s.id, query: s.query });
-    else if (s.view === 'big') store.open('big', { savedId: s.id, query: s.query });
-    else if (s.view === 'dupes') store.open('dupes', { savedId: s.id });
-    else store.open('search', { savedId: s.id, query: s.query });
+  function openSaved(s: SavedSearch) {
+    // Les filtres enregistrés (dont le dossier cible) sont rétablis avec la requête.
+    const filters = { ...emptyFilters(), ...(s.filters ?? {}) };
+    if (s.view === 'captures') store.open('captures', { savedId: s.id, query: s.query, filters });
+    else if (s.view === 'big') store.open('big', { savedId: s.id, query: s.query, filters });
+    else if (s.view === 'dupes') store.open('dupes', { savedId: s.id, filters });
+    else store.open('search', { savedId: s.id, query: s.query, filters });
   }
 
   // ---------- Gestion des recherches enregistrées ----------

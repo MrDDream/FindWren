@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::exclusions::Exclusion;
+use crate::query::UiFilters;
 use crate::volumes::{list_drives, DriveKind};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -117,11 +118,19 @@ pub struct SavedSearch {
     pub query: String,
     /// Vue dédiée : `search`, `captures`, `big`, `dupes`.
     pub view: String,
+    /// Filtres enregistrés avec la requête (dossier cible « Dans », type, taille, date).
+    pub filters: UiFilters,
 }
 
 impl Default for SavedSearch {
     fn default() -> Self {
-        SavedSearch { id: String::new(), label: String::new(), query: String::new(), view: "search".into() }
+        SavedSearch {
+            id: String::new(),
+            label: String::new(),
+            query: String::new(),
+            view: "search".into(),
+            filters: UiFilters::default(),
+        }
     }
 }
 
@@ -132,18 +141,21 @@ pub fn default_saved() -> Vec<SavedSearch> {
             label: "Captures d'écran".into(),
             query: "chemin:Captures ext:png;jpg;jpeg;webp;gif;bmp".into(),
             view: "captures".into(),
+            ..Default::default()
         },
         SavedSearch {
             id: "gros".into(),
             label: "Gros fichiers (> 1 Go)".into(),
             query: "taille:>1go".into(),
             view: "big".into(),
+            ..Default::default()
         },
         SavedSearch {
             id: "doublons".into(),
             label: "Doublons probables".into(),
             query: String::new(),
             view: "dupes".into(),
+            ..Default::default()
         },
     ]
 }
@@ -424,6 +436,18 @@ impl Paths {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_search_keeps_its_target_folder() {
+        // Recherche enregistrée par une version précédente : pas de filtres.
+        let old: SavedSearch =
+            serde_json::from_str(r#"{"id":"s1","label":"Rapports","query":"rapport","view":"search"}"#).unwrap();
+        assert_eq!(old.filters, UiFilters::default());
+        let mut s = old.clone();
+        s.filters.within = Some(r"D:\Travail".into());
+        let back: SavedSearch = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.filters.within.as_deref(), Some(r"D:\Travail"));
+    }
 
     #[test]
     fn defaults_match_design() {

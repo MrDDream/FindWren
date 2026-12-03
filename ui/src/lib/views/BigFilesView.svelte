@@ -2,10 +2,11 @@
   // Onglet « Gros fichiers » : répartition par famille et tableau trié par taille.
   import { openFile, reveal, trash } from '../actions';
   import { api, type BigCategory, type Row } from '../api';
-  import { emptyFilters, store, type Tab } from '../app.svelte';
+  import { emptyFilters, matchesSaved, store, updateSaved, type Tab } from '../app.svelte';
   import FileIcon from '../components/FileIcon.svelte';
   import FileMenu from '../components/FileMenu.svelte';
   import Icon from '../components/Icon.svelte';
+  import WithinPicker from '../components/WithinPicker.svelte';
   import { BIG_CATS } from '../filetypes';
   import { fmtDate, fmtSize, plural, prettyDir } from '../format';
   import { ResultSet } from '../results.svelte';
@@ -24,7 +25,7 @@
   const MAX_LOADED = 200_000;
 
   $effect(() => {
-    const params = { query: tab.query, filters: emptyFilters(), sort: 'size' as const, desc: true };
+    const params = { query: tab.query, filters: { ...emptyFilters(), within: tab.filters.within ?? null }, sort: 'size' as const, desc: true };
     void store.indexVersion;
     let stale = false;
     const t = setTimeout(async () => {
@@ -48,18 +49,13 @@
   });
 
   const savedSearch = $derived(store.settings?.saved.find((x) => x.id === tab.savedId));
-  const isSaved = $derived(!!savedSearch && savedSearch.query === tab.query);
-
-  async function saveQuery() {
-    const s = store.settings;
-    if (!s || !tab.savedId) return;
-    const next = $state.snapshot(s);
-    const x = next.saved.find((y) => y.id === tab.savedId);
-    if (!x) return;
-    x.query = tab.query;
-    await store.saveSettings(next);
-    store.toast('Recherche enregistrée mise à jour');
-  }
+  const isSaved = $derived(matchesSaved(savedSearch, tab));
+  const saveQuery = () => updateSaved(tab);
+  const where = $derived.by(() => {
+    const w = tab.filters.within;
+    if (!w) return "sur l'ensemble des volumes";
+    return `dans ${store.volumes.find((v) => v.key === w)?.label ?? w}`;
+  });
 
   const grand = $derived(all.reduce((n, r) => n + r.size, 0));
   const breakdown = $derived(
@@ -116,6 +112,7 @@
         oninput={(e) => store.update(tab.id, { query: e.currentTarget.value })}
         spellcheck="false"
       />
+      <WithinPicker value={tab.filters.within} onchange={(w) => store.update(tab.id, { filters: { ...tab.filters, within: w } })} />
       {#if isSaved}
         <span class="saved"><Icon name="star" size={13} fill="currentColor" />Enregistrée</span>
       {:else if tab.savedId}
@@ -130,7 +127,7 @@
           {#if cat}
             {plural(rows.length, 'fichier', 'fichiers')} · {catLabel(cat).toLowerCase()}
           {:else}
-            {plural(rs.total, 'fichier', 'fichiers')} correspondant{rs.total > 1 ? 's' : ''} sur l'ensemble des volumes{rs.total > all.length
+            {plural(rs.total, 'fichier', 'fichiers')} correspondant{rs.total > 1 ? 's' : ''} {where}{rs.total > all.length
               ? ` (répartition calculée sur les ${all.length.toLocaleString('fr-FR')} plus gros)`
               : ''}
           {/if}

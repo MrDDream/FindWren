@@ -1,9 +1,8 @@
 <script lang="ts">
   // Onglet de recherche : filtres, tri par colonne, liste virtualisée ou grille, volet de détails.
-  import { open as openDialog } from '@tauri-apps/plugin-dialog';
   import { SvelteSet } from 'svelte/reactivity';
   import { copyFiles, copyPaths, openFile, openMany, rename, reveal, shellMenu, showProperties, startDrag, trash } from '../actions';
-  import { api, type Category, type Row, type Settings, type SortKey } from '../api';
+  import { api, type Category, type Filters, type Row, type Settings, type SortKey } from '../api';
   import { matchKeys, store, type Tab } from '../app.svelte';
   import DetailsPane from '../components/DetailsPane.svelte';
   import Dropdown from '../components/Dropdown.svelte';
@@ -12,6 +11,7 @@
   import Icon from '../components/Icon.svelte';
   import Modal from '../components/Modal.svelte';
   import Thumb from '../components/Thumb.svelte';
+  import WithinPicker from '../components/WithinPicker.svelte';
   import { TYPE_GROUPS, typeStyle } from '../filetypes';
   import { fmtDate, fmtNum, fmtSize, prettyDir, splitHighlight } from '../format';
   import { ResultSet } from '../results.svelte';
@@ -347,15 +347,6 @@
   ];
   const sizeLabel = $derived(SIZES.find((s) => s.id === tab.filters.size)?.label.split(' (')[0] ?? 'Toutes');
   const dateLabel = $derived(DATES.find((s) => s.id === tab.filters.modified)?.label ?? 'Toujours');
-  const withinLabel = $derived(
-    tab.filters.within ? (store.volumes.find((v) => v.key === tab.filters.within)?.label ?? tab.filters.within) : 'Partout',
-  );
-
-  async function pickFolder(close: () => void) {
-    close();
-    const dir = await openDialog({ directory: true, title: 'Chercher dans…' });
-    if (dir && !Array.isArray(dir)) store.update(tab.id, { filters: { ...tab.filters, within: dir } });
-  }
 
   function typeCount(cats: Category[]) {
     return cats.reduce((n, c) => n + (rs.counts[c] ?? 0), 0);
@@ -467,12 +458,25 @@
     else menu = { row: r, rows, x: e.clientX, y: e.clientY };
   }
 
+  const hasFilters = $derived(
+    !!(tab.filters.within || tab.filters.size || tab.filters.modified || tab.filters.kind || tab.filters.types.length),
+  );
+  /** Nom proposé pour une recherche sans texte (seulement des filtres) : le dossier cible. */
+  const defaultSaveName = $derived.by(() => {
+    const w = tab.filters.within;
+    if (!w) return '';
+    const vol = store.volumes.find((v) => v.key === w);
+    return vol ? vol.label : (w.split(/[\\/]/).filter(Boolean).pop() ?? w);
+  });
+
   async function saveSearch(label: string) {
     saving = false;
     const s = store.settings;
     if (!s || !label.trim()) return;
     const next = $state.snapshot(s);
-    next.saved.push({ id: `s${Date.now().toString(36)}`, label: label.trim(), query: tab.query, view: 'search' });
+    // Les filtres (dossier cible « Dans », type, taille, date) sont enregistrés avec la requête.
+    const filters = $state.snapshot(tab.filters) as Filters;
+    next.saved.push({ id: `s${Date.now().toString(36)}`, label: label.trim(), query: tab.query, view: 'search', filters });
     await store.saveSettings(next);
     store.toast('Recherche enregistrée');
   }
@@ -540,7 +544,7 @@
         spellcheck="false"
       />
       {#if store.keyLabel('focusSearch')}<kbd>{store.keyLabel('focusSearch', ' ')}</kbd>{/if}
-      <button type="button" class="ghost save" disabled={!tab.query.trim()} onclick={() => (saving = true)}>
+      <button type="button" class="ghost save" disabled={!tab.query.trim() && !hasFilters} onclick={() => (saving = true)}>
         <Icon name="star" size={15} />Enregistrer
       </button>
     </div>
@@ -603,30 +607,7 @@
           {/each}
         {/snippet}
       </Dropdown>
-      <Dropdown icon="folder" label="Dans" value={withinLabel} active={!!tab.filters.within} width={260}>
-        {#snippet children(close)}
-          <button
-            type="button"
-            class="menu-item"
-            onclick={() => {
-              store.update(tab.id, { filters: { ...tab.filters, within: null } });
-              close();
-            }}><span class="radio" class:on={!tab.filters.within}></span>Partout</button
-          >
-          {#each store.volumes as v (v.key)}
-            <button
-              type="button"
-              class="menu-item"
-              onclick={() => {
-                store.update(tab.id, { filters: { ...tab.filters, within: v.key } });
-                close();
-              }}><span class="radio" class:on={tab.filters.within === v.key}></span><span class="ellipsis">{v.label}</span></button
-            >
-          {/each}
-          <div class="menu-sep"></div>
-          <button type="button" class="menu-item" onclick={() => pickFolder(close)}><Icon name="folder" size={15} />Choisir un dossier…</button>
-        {/snippet}
-      </Dropdown>
+      <WithinPicker value={tab.filters.within} onchange={(w) => store.update(tab.id, { filters: { ...tab.filters, within: w } })} />
       <span style="flex: 1"></span>
       <p class="count">
         <strong>{fmtNum(rs.total)} {rs.total > 1 ? 'résultats' : 'résultat'}</strong> · {rs.elapsed < 1 ? '< 1' : Math.round(rs.elapsed)} ms
@@ -866,7 +847,7 @@
   />
 {/if}
 {#if saving}
-  <Modal title="Nom de la recherche enregistrée" value={tab.query} confirm="Enregistrer" onclose={() => (saving = false)} onsubmit={saveSearch} />
+  <Modal title="Nom de la recherche enregistrée" value={tab.query.trim() || defaultSaveName} confirm="Enregistrer" onclose={() => (saving = false)} onsubmit={saveSearch} />
 {/if}
 
 <style>
@@ -943,16 +924,6 @@
   .check.on {
     border-color: var(--accent);
     background: var(--accent);
-  }
-  .radio {
-    flex: none;
-    width: 16px;
-    height: 16px;
-    border-radius: 50%;
-    border: 1.5px solid var(--checkbox);
-  }
-  .radio.on {
-    border: 5px solid var(--accent);
   }
   .body {
     flex: 1;

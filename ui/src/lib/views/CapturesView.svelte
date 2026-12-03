@@ -2,11 +2,12 @@
   // Onglet « Captures d'écran » : galerie groupée par période, taille des vignettes réglable.
   import { copyImage, openFile, reveal } from '../actions';
   import { api, type Row, type SortKey } from '../api';
-  import { store, type Tab } from '../app.svelte';
+  import { matchesSaved, store, updateSaved, type Tab } from '../app.svelte';
   import Dropdown from '../components/Dropdown.svelte';
   import FileMenu from '../components/FileMenu.svelte';
   import Icon from '../components/Icon.svelte';
   import Thumb from '../components/Thumb.svelte';
+  import WithinPicker from '../components/WithinPicker.svelte';
   import { typeStyle } from '../filetypes';
   import { fmtDate, fmtSize, plural } from '../format';
   import { ResultSet } from '../results.svelte';
@@ -23,10 +24,10 @@
   const zoom = $derived(tab.zoom ?? 150);
 
   const saved = $derived(store.settings?.saved.find((s) => s.id === tab.savedId));
-  const isSaved = $derived(!!saved && saved.query === tab.query);
+  const isSaved = $derived(matchesSaved(saved, tab));
 
   $effect(() => {
-    const params = { query: tab.query, filters: { types: [], size: null, modified: null, within: null }, sort: tab.sort, desc: tab.desc };
+    const params = { query: tab.query, filters: { types: [], size: null, modified: null, within: tab.filters.within ?? null }, sort: tab.sort, desc: tab.desc };
     void store.indexVersion;
     const t = setTimeout(async () => {
       const t0 = performance.now();
@@ -91,15 +92,7 @@
     return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
   }
 
-  async function saveQuery() {
-    const s = store.settings;
-    if (!s || !tab.savedId) return;
-    const next = $state.snapshot(s);
-    const item = next.saved.find((x) => x.id === tab.savedId);
-    if (item) item.query = tab.query;
-    await store.saveSettings(next);
-    store.toast('Recherche enregistrée mise à jour');
-  }
+  const saveQuery = () => updateSaved(tab);
 
   function onKey(e: KeyboardEvent) {
     if ((e.target as HTMLElement).tagName === 'INPUT') return;
@@ -147,6 +140,7 @@
     </div>
 
     <div class="toolbar">
+      <WithinPicker value={tab.filters.within} onchange={(w) => store.update(tab.id, { filters: { ...tab.filters, within: w } })} />
       <Dropdown label="Grouper" value={GROUPS.find((g) => g.id === group)?.label ?? ''} width={180}>
         {#snippet children(close)}
           {#each GROUPS as g (g.id)}
