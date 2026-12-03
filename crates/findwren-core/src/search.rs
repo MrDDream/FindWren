@@ -1,6 +1,6 @@
 //! Exécution des recherches : balayage parallèle de l'index, filtres, tri et lignes à afficher.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
@@ -56,7 +56,34 @@ pub struct SearchResult {
     /// Disposition de l'index au moment de la recherche (voir [`Index::layout`]) : si elle a
     /// changé depuis, les références ne sont plus valables et la recherche doit être relancée.
     pub layout: u64,
+    /// Nombre de références en tête de `refs` déjà dans l'ordre définitif ; les suivantes sont
+    /// toutes « après » elles mais pas encore triées (voir [`SearchResult::ensure_sorted`]).
+    pub sorted: usize,
+    sorter: Option<Arc<Sorter>>,
 }
+
+impl SearchResult {
+    /// Trie au moins les `upto` premières références (tri complété par paliers, à la demande).
+    /// `index` doit être celui de la recherche (même [`Index::layout`]).
+    pub fn ensure_sorted(&mut self, index: &Index, upto: usize) {
+        let n = self.refs.len();
+        let upto = upto.min(n);
+        if upto <= self.sorted {
+            return;
+        }
+        let Some(sorter) = self.sorter.clone() else {
+            self.sorted = n;
+            return;
+        };
+        // Par paliers croissants : défiler page après page ne retrie pas à chaque page.
+        let target = upto.max(self.sorted.saturating_mul(4)).max(FIRST_SORTED).min(n);
+        sorter.sort_prefix(index, &mut self.refs[self.sorted..], target - self.sorted);
+        self.sorted = target;
+    }
+}
+
+/// Nombre de résultats triés d'emblée par [`search_top`] : les premiers écrans.
+pub const FIRST_SORTED: usize = 2_000;
 
 /// Requête prête à être exécutée sur un index donné.
 pub struct Compiled {
@@ -259,6 +286,75 @@ struct VolCtx<'a> {
     blocked: Memo,
     blocked_mask: u8,
     path_memos: Vec<Memo>,
+    /// Termes de chemin (`photos\2024`) de la requête principale, évalués dossier par dossier.
+    path_terms: Vec<(usize, PathTermMemo)>,
+}
+
+/// Mémos d'un terme de chemin : `has` = le chemin de l'entrée contient le motif ; `ends` = le
+/// chemin du dossier, suivi d'un séparateur, se termine par la partie du motif avant son dernier
+/// séparateur.
+struct PathTermMemo {
+    has: Memo,
+    ends: Memo,
+}
+
+impl CTerm {
+    /// Évalue un terme `PathSubstring` sans construire le chemin de chaque entrée : le chemin
+    /// contient le motif si celui de son dossier le contient déjà, ou si une occurrence se termine
+    /// dans son nom (le dernier séparateur du motif tombe alors juste avant le nom). Le chemin d'un
+    /// dossier n'est construit qu'une fois, et seulement si un nom commence par la fin du motif.
+    fn path_hit(&self, m: &PathTermMemo, v: &VolumeIndex, i: u32) -> bool {
+        let mut chain = [NONE; 64];
+        let mut n = 0;
+        let mut cur = i;
+        let mut val = loop {
+            if cur == NONE {
+                break false;
+            }
+            match m.has.0[cur as usize].load(Ordering::Relaxed) {
+                1 => break true,
+                2 => break false,
+                _ => {}
+            }
+            if n == chain.len() {
+                // Arborescence très profonde : calcul direct.
+                return with_path(v, i, b'\\', |p| self.finder.find(p).is_some());
+            }
+            chain[n] = cur;
+            n += 1;
+            cur = v.parent(cur);
+        };
+        let sep = self.pat.iter().rposition(|&b| b == b'\\').unwrap_or(0);
+        let (head, tail) = (&self.pat[..=sep], &self.pat[sep + 1..]);
+        for &e in chain[..n].iter().rev() {
+            if !val {
+                let p = v.parent(e);
+                val = if p == NONE {
+                    with_path(v, e, b'\\', |b| self.finder.find(b).is_some())
+                } else if v.lower_name(e).starts_with(tail) {
+                    match m.ends.0[p as usize].load(Ordering::Relaxed) {
+                        1 => true,
+                        2 => false,
+                        _ => {
+                            let r = with_path(v, p, b'\\', |b| {
+                                if b.last() == Some(&b'\\') {
+                                    b.ends_with(head)
+                                } else {
+                                    b.ends_with(&head[..head.len() - 1])
+                                }
+                            });
+                            m.ends.0[p as usize].store(if r { 1 } else { 2 }, Ordering::Relaxed);
+                            r
+                        }
+                    }
+                } else {
+                    false
+                };
+            }
+            m.has.0[e as usize].store(if val { 1 } else { 2 }, Ordering::Relaxed);
+        }
+        val
+    }
 }
 
 #[inline]
@@ -276,7 +372,7 @@ impl Compiled {
     }
 
     /// Critères qui ne portent que sur l'entrée elle-même (utilisés aussi par les alternatives « OU »).
-    fn matches_entry(&self, v: &VolumeIndex, i: u32, f: u8) -> bool {
+    fn matches_entry(&self, v: &VolumeIndex, i: u32, f: u8, skip_path_terms: bool) -> bool {
         let is_dir = f & flag::DIR != 0;
         if f & self.attr_on != self.attr_on || f & self.attr_off != 0 {
             return false;
@@ -303,6 +399,9 @@ impl Compiled {
             }
         }
         for t in &self.terms {
+            if skip_path_terms && t.kind == TermKind::PathSubstring {
+                continue;
+            }
             if t.hit(v, i) == t.negate {
                 return false;
             }
@@ -313,7 +412,7 @@ impl Compiled {
                 return false;
             }
         }
-        self.any_of.iter().all(|g| g.iter().any(|alt| alt.matches_entry(v, i, f)))
+        self.any_of.iter().all(|g| g.iter().any(|alt| alt.matches_entry(v, i, f, false)))
     }
 
     fn matches(&self, ctx: &VolCtx, i: u32) -> bool {
@@ -323,8 +422,14 @@ impl Compiled {
             return false;
         }
         let is_dir = f & flag::DIR != 0;
-        if !self.matches_entry(v, i, f) {
+        if !self.matches_entry(v, i, f, true) {
             return false;
+        }
+        for (k, m) in &ctx.path_terms {
+            let t = &self.terms[*k];
+            if t.path_hit(m, v, i) == t.negate {
+                return false;
+            }
         }
         if let Some(targets) = &ctx.targets {
             let mut ok = false;
@@ -378,6 +483,19 @@ fn with_path<R>(v: &VolumeIndex, i: u32, sep: u8, f: impl FnOnce(&[u8]) -> R) ->
 
 /// Lance une recherche. Renvoie `None` si `cancel` passe à vrai pendant l'exécution.
 pub fn search(index: &Index, c: &Compiled, opts: &SearchOptions, cancel: &AtomicBool) -> Option<SearchResult> {
+    search_top(index, c, opts, cancel, usize::MAX)
+}
+
+/// Comme [`search`], mais seules les `first` premières références sont triées : les suivantes le
+/// seront à la demande ([`SearchResult::ensure_sorted`]). Trier des millions de résultats prend
+/// plus d'une seconde, alors que l'écran n'en montre que quelques dizaines.
+pub fn search_top(
+    index: &Index,
+    c: &Compiled,
+    opts: &SearchOptions,
+    cancel: &AtomicBool,
+    first: usize,
+) -> Option<SearchResult> {
     let t0 = Instant::now();
     let mut matches: Vec<(EntryRef, u8)> = Vec::new();
     for (vid, v) in index.volumes() {
@@ -405,6 +523,13 @@ pub fn search(index: &Index, c: &Compiled, opts: &SearchOptions, cancel: &Atomic
                 (flag::EXCLUDED | flag::HIDDEN | flag::SYSTEM) & !c.wanted_flags()
             },
             path_memos: c.path_contains.iter().map(|_| Memo::new(v.slots())).collect(),
+            path_terms: c
+                .terms
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| t.kind == TermKind::PathSubstring)
+                .map(|(k, _)| (k, PathTermMemo { has: Memo::new(v.slots()), ends: Memo::new(v.slots()) }))
+                .collect(),
         };
         let part: Vec<(EntryRef, u8)> = (0..v.slots() as u32)
             .into_par_iter()
@@ -434,13 +559,17 @@ pub fn search(index: &Index, c: &Compiled, opts: &SearchOptions, cancel: &Atomic
     if cancel.load(Ordering::Relaxed) {
         return None;
     }
-    sort_refs(index, &mut refs, opts.sort, opts.desc, c.first_needle.as_deref());
+    let sorter = Arc::new(Sorter::new(index, &refs, opts.sort, opts.desc, c.first_needle.clone()));
+    let sorted = first.min(refs.len());
+    sorter.sort_prefix(index, &mut refs, sorted);
     Some(SearchResult {
         refs,
         counts,
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
         generation: index.generation(),
         layout: index.layout(),
+        sorted,
+        sorter: Some(sorter),
     })
 }
 
@@ -453,94 +582,192 @@ fn prefix8(b: &[u8]) -> u64 {
     u64::from_be_bytes(a)
 }
 
-/// Trie des références selon une clé.
-pub fn sort_refs(index: &Index, refs: &mut [EntryRef], key: SortKey, desc: bool, needle: Option<&[u8]>) {
-    use std::cmp::Ordering as O;
-    let get = |r: &EntryRef| {
-        let v = index.volume(r.vol()).expect("volume");
-        (v, r.idx())
-    };
-    let by_name = |a: &EntryRef, b: &EntryRef| -> O {
-        let (va, ia) = get(a);
-        let (vb, ib) = get(b);
-        va.lower_name(ia).cmp(vb.lower_name(ib)).then_with(|| va.name(ia).cmp(vb.name(ib)))
-    };
-    // Tri par clés extraites une fois pour toutes : (clé principale, 8 premiers octets du nom).
-    // Les comparaisons se font presque toujours sur des entiers, sans aller lire les noms.
-    let by_keys = |refs: &mut [EntryRef], primary: &(dyn Fn(EntryRef, &VolumeIndex, u32) -> u64 + Sync)| {
-        let mut keyed: Vec<(u64, u64, EntryRef)> = refs
-            .par_iter()
-            .map(|r| {
-                let (v, i) = get(r);
-                (primary(*r, v, i), prefix8(v.lower_name(i)), *r)
-            })
-            .collect();
-        keyed.par_sort_unstable_by(|a, b| {
-            a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then_with(|| by_name(&a.2, &b.2)).then(a.2.cmp(&b.2))
-        });
-        for (k, (_, _, r)) in keyed.into_iter().enumerate() {
-            refs[k] = r;
-        }
-    };
-    // Entier signé → non signé en conservant l'ordre.
-    let ord_i64 = |x: i64| (x as u64) ^ (1 << 63);
-    match key {
-        SortKey::Name => by_keys(refs, &|_, _, _| 0),
-        SortKey::Size => by_keys(refs, &|_, v, i| v.size(i)),
-        SortKey::Mtime => by_keys(refs, &|_, v, i| ord_i64(v.mtime(i))),
-        SortKey::Ctime => by_keys(refs, &|_, v, i| ord_i64(v.ctime(i))),
-        SortKey::Ext => by_keys(refs, &|_, v, i| {
-            prefix8(extension_of(std::str::from_utf8(v.lower_name(i)).unwrap_or("")).as_bytes())
-        }),
-        SortKey::Type => by_keys(refs, &|_, v, i| {
-            let ext = prefix8(extension_of(std::str::from_utf8(v.lower_name(i)).unwrap_or("")).as_bytes());
-            ((v.category(i) as u64) << 56) | (ext >> 8)
-        }),
-        SortKey::Attrib => by_keys(refs, &|_, v, i| (v.flags(i) & (flag::DIR | flag::HIDDEN | flag::SYSTEM)) as u64),
-        SortKey::Path => {
+/// Clés de tri extraites une fois pour toutes : (clé principale, clé secondaire, 8 premiers octets
+/// du nom, référence). Les comparaisons se font presque toujours sur des entiers, sans lire les noms.
+type Keyed = (u64, u64, u64, EntryRef);
+
+/// Ordre de tri d'une recherche, conservé avec ses résultats pour compléter le tri à la demande.
+#[derive(Debug)]
+struct Sorter {
+    key: SortKey,
+    desc: bool,
+    needle: Option<Vec<u8>>,
+    /// Tri par chemin : rang de chaque dossier parent dans l'ordre alphabétique des chemins,
+    /// par volume puis par numéro d'entrée du dossier.
+    dir_rank: Vec<Vec<u32>>,
+}
+
+impl Sorter {
+    fn new(index: &Index, refs: &[EntryRef], key: SortKey, desc: bool, needle: Option<Vec<u8>>) -> Sorter {
+        let mut dir_rank: Vec<Vec<u32>> = Vec::new();
+        if key == SortKey::Path {
             // Les résultats partagent peu de dossiers : on classe une fois chaque dossier parent
             // distinct, puis on trie les résultats par (rang du dossier, nom), sans chaîne par résultat.
-            let mut dirs: Vec<(u16, u32)> = refs.iter().map(|r| (r.vol(), get(r).0.parent(r.idx()))).collect();
-            dirs.par_sort_unstable();
-            dirs.dedup();
-            let mut keyed: Vec<(String, (u16, u32))> = dirs
-                .into_par_iter()
-                .map(|(vol, p)| {
-                    let v = index.volume(vol).expect("volume");
-                    let path = if p == NONE { String::new() } else { to_lower_same_len(&v.path(p)) };
-                    (path, (vol, p))
+            let nvol = index.volumes().map(|(id, _)| id as usize + 1).max().unwrap_or(0);
+            let marks: Vec<Vec<AtomicBool>> = (0..nvol)
+                .map(|id| {
+                    let n = index.volume(id as u16).map_or(0, |v| v.slots());
+                    (0..n).map(|_| AtomicBool::new(false)).collect()
                 })
                 .collect();
+            refs.par_iter().for_each(|r| {
+                if let Some(v) = index.volume(r.vol()) {
+                    let p = v.parent(r.idx());
+                    if let Some(m) = marks.get(r.vol() as usize).and_then(|m| m.get(p as usize)) {
+                        m.store(true, Ordering::Relaxed);
+                    }
+                }
+            });
+            let dirs: Vec<(u16, u32)> = marks
+                .iter()
+                .enumerate()
+                .flat_map(|(vol, m)| {
+                    m.par_iter()
+                        .enumerate()
+                        .filter(|(_, x)| x.load(Ordering::Relaxed))
+                        .map(|(p, _)| (vol as u16, p as u32))
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            let mut keyed: Vec<(String, (u16, u32))> = dirs
+                .into_par_iter()
+                .filter_map(|(vol, p)| Some((to_lower_same_len(&index.volume(vol)?.path(p)), (vol, p))))
+                .collect();
             keyed.par_sort_unstable();
-            let rank: HashMap<(u16, u32), u32> =
-                keyed.into_iter().enumerate().map(|(k, (_, d))| (d, k as u32)).collect();
-            by_keys(refs, &|r, v, i| rank.get(&(r.vol(), v.parent(i))).copied().unwrap_or(0) as u64);
+            dir_rank = marks.iter().map(|m| vec![0u32; m.len()]).collect();
+            for (k, (_, (vol, p))) in keyed.into_iter().enumerate() {
+                dir_rank[vol as usize][p as usize] = k as u32;
+            }
         }
-        SortKey::Relevance => {
-            // Pertinence : nom exact, puis commence par, puis contient ; à égalité, le plus récent.
-            refs.par_sort_unstable_by(|a, b| {
-                let (va, ia) = get(a);
-                let (vb, ib) = get(b);
-                let rank = |v: &VolumeIndex, i: u32| -> u8 {
-                    match needle {
-                        Some(n) if v.lower_name(i) == n => 0,
-                        Some(n) if v.lower_name(i).starts_with(n) => 1,
-                        Some(_) => 2,
-                        None => 2,
+        Sorter { key, desc, needle, dir_rank }
+    }
+
+    fn keyed(&self, index: &Index, refs: &[EntryRef]) -> Vec<Keyed> {
+        // Entier signé → non signé en conservant l'ordre.
+        let ord_i64 = |x: i64| (x as u64) ^ (1 << 63);
+        let ext_key = |v: &VolumeIndex, i: u32| {
+            prefix8(extension_of(std::str::from_utf8(v.lower_name(i)).unwrap_or("")).as_bytes())
+        };
+        refs.par_iter()
+            .map(|r| {
+                let Some(v) = index.volume(r.vol()) else { return (u64::MAX, u64::MAX, u64::MAX, *r) };
+                let i = r.idx();
+                let lower = v.lower_name(i);
+                let (k1, k2) = match self.key {
+                    SortKey::Name => (0, 0),
+                    SortKey::Size => (v.size(i), 0),
+                    SortKey::Mtime => (ord_i64(v.mtime(i)), 0),
+                    SortKey::Ctime => (ord_i64(v.ctime(i)), 0),
+                    SortKey::Ext => (ext_key(v, i), 0),
+                    SortKey::Type => (((v.category(i) as u64) << 56) | (ext_key(v, i) >> 8), 0),
+                    SortKey::Attrib => ((v.flags(i) & (flag::DIR | flag::HIDDEN | flag::SYSTEM)) as u64, 0),
+                    SortKey::Path => {
+                        let rank = self.dir_rank.get(r.vol() as usize).and_then(|d| d.get(v.parent(i) as usize));
+                        (rank.copied().unwrap_or(0) as u64, 0)
+                    }
+                    // Pertinence : nom exact, puis commence par, puis contient ; à égalité, le plus récent.
+                    SortKey::Relevance => {
+                        let rank = match self.needle.as_deref() {
+                            Some(n) if lower == n => 0,
+                            Some(n) if lower.starts_with(n) => 1,
+                            _ => 2,
+                        };
+                        (rank, !ord_i64(v.mtime(i)))
                     }
                 };
-                rank(va, ia)
-                    .cmp(&rank(vb, ib))
-                    .then_with(|| vb.mtime(ib).cmp(&va.mtime(ia)))
-                    .then_with(|| by_name(a, b))
-            });
-            // L'ordre de pertinence ne s'inverse pas.
-            return;
+                (k1, k2, prefix8(lower), *r)
+            })
+            .collect()
+    }
+
+    fn cmp(&self, index: &Index, a: &Keyed, b: &Keyed) -> std::cmp::Ordering {
+        let o = a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)).then_with(|| {
+            match (index.get(a.3), index.get(b.3)) {
+                (Some((va, ia)), Some((vb, ib))) => {
+                    va.lower_name(ia).cmp(vb.lower_name(ib)).then_with(|| va.name(ia).cmp(vb.name(ib)))
+                }
+                _ => std::cmp::Ordering::Equal,
+            }
+            .then(a.3.cmp(&b.3))
+        });
+        // L'ordre de pertinence ne s'inverse pas.
+        if self.desc && self.key != SortKey::Relevance {
+            o.reverse()
+        } else {
+            o
         }
     }
-    if desc {
-        refs.reverse();
+
+    /// Place dans l'ordre les `k` premiers éléments de `refs` ; les suivants restent en vrac,
+    /// mais tous après eux.
+    fn sort_prefix(&self, index: &Index, refs: &mut [EntryRef], k: usize) {
+        let k = k.min(refs.len());
+        if k == 0 {
+            return;
+        }
+        let mut keyed = self.keyed(index, refs);
+        let cmp = |a: &Keyed, b: &Keyed| self.cmp(index, a, b);
+        if k >= keyed.len() {
+            keyed.par_sort_unstable_by(cmp);
+            for (dst, (_, _, _, r)) in refs.iter_mut().zip(keyed) {
+                *dst = r;
+            }
+            return;
+        }
+        // Les k plus petits, en parallèle : chaque tranche garde ses k plus petits dans un tas
+        // borné (presque tous les éléments sont écartés en une comparaison) ; le k-ième de
+        // l'ensemble sert de pivot. L'ordre étant total (la référence départage), les k premiers
+        // sont exactement ceux qui ne le dépassent pas.
+        struct Item<'a>(Keyed, &'a Sorter, &'a Index);
+        impl PartialEq for Item<'_> {
+            fn eq(&self, o: &Self) -> bool {
+                self.0 .3 == o.0 .3
+            }
+        }
+        impl Eq for Item<'_> {}
+        impl PartialOrd for Item<'_> {
+            fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {
+                Some(self.cmp(o))
+            }
+        }
+        impl Ord for Item<'_> {
+            fn cmp(&self, o: &Self) -> std::cmp::Ordering {
+                self.1.cmp(self.2, &self.0, &o.0)
+            }
+        }
+        let chunk = keyed.len().div_ceil(rayon::current_num_threads().max(1) * 4).max(4096);
+        let mut top: Vec<Keyed> = keyed
+            .par_chunks(chunk)
+            .flat_map_iter(|c| {
+                let mut heap = std::collections::BinaryHeap::with_capacity(k + 1);
+                for x in c {
+                    if heap.len() < k {
+                        heap.push(Item(*x, self, index));
+                    } else if let Some(mut max) = heap.peek_mut() {
+                        if cmp(x, &max.0) == std::cmp::Ordering::Less {
+                            *max = Item(*x, self, index);
+                        }
+                    }
+                }
+                heap.into_iter().map(|i| i.0)
+            })
+            .collect();
+        top.par_sort_unstable_by(cmp);
+        top.truncate(k);
+        let pivot = top[k - 1];
+        let rest: Vec<EntryRef> =
+            keyed.par_iter().filter(|x| cmp(x, &pivot) == std::cmp::Ordering::Greater).map(|x| x.3).collect();
+        debug_assert_eq!(k + rest.len(), refs.len());
+        for (dst, r) in refs.iter_mut().zip(top.into_iter().map(|x| x.3).chain(rest)) {
+            *dst = r;
+        }
     }
+}
+
+/// Trie des références selon une clé.
+pub fn sort_refs(index: &Index, refs: &mut [EntryRef], key: SortKey, desc: bool, needle: Option<&[u8]>) {
+    let sorter = Sorter::new(index, refs, key, desc, needle.map(<[u8]>::to_vec));
+    sorter.sort_prefix(index, refs, refs.len());
 }
 
 /// Ligne envoyée à l'interface.
@@ -637,6 +864,103 @@ mod tests {
         let c = Compiled::new(&parse(q, Now(0)), idx);
         let res = search(idx, &c, &opts, &AtomicBool::new(false)).unwrap();
         res.refs.iter().map(|r| row(idx, *r, None).unwrap().name).collect()
+    }
+
+    /// Arborescence pseudo-aléatoire pour comparer les chemins rapides au calcul direct.
+    fn random_tree(root: &str, n: usize, seed: u64) -> Index {
+        let info = VolumeInfo {
+            key: "R".into(),
+            kind: VolumeKind::Scan,
+            fs: "test".into(),
+            usn_journal_id: 0,
+            next_usn: 0,
+            scanned_at: 0,
+        };
+        let mut v = VolumeIndex::new(info, root, 0);
+        let mut dirs = vec![0u32];
+        let mut seed = seed;
+        let mut rnd = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        const W: &[&str] = &["Photos", "photo", "2024", "Docs", "a", "ab", "b.txt", "photos 2024", "x"];
+        for k in 0..n {
+            let r = rnd();
+            let parent = dirs[r as usize % dirs.len()];
+            let name =
+                format!("{}{}", W[(r >> 8) as usize % W.len()], if r % 3 == 0 { String::new() } else { k.to_string() });
+            let dir = (r >> 20) % 3 == 0;
+            let i = v.push(parent, &name, if dir { flag::DIR } else { 0 }, k as u64, k as i64, 0, 0);
+            if dir {
+                dirs.push(i);
+            }
+        }
+        let mut idx = Index::new();
+        idx.put_volume(v);
+        idx
+    }
+
+    #[test]
+    fn path_terms_match_full_path_evaluation() {
+        for root in ["C:", "C:\\", "\\\\nas\\partage"] {
+            let idx = random_tree(root, 4000, 0x1234_5678_9abc_def1);
+            let (_, v) = idx.volumes().next().unwrap();
+            for needle in [
+                "photo\\",
+                "\\photo",
+                "photos\\2024",
+                "\\a\\",
+                "c:\\photo",
+                "\\",
+                "docs\\ab",
+                "nas\\partage\\x",
+                "photo\\a",
+                "2024\\b.txt",
+                "ab !photo\\",
+                "ab !\\photo",
+            ] {
+                let c = Compiled::new(&parse(needle, Now(0)), &idx);
+                let opts = SearchOptions { sort: SortKey::Name, desc: false, include_hidden: true };
+                let got: HashSet<EntryRef> =
+                    search(&idx, &c, &opts, &AtomicBool::new(false)).unwrap().refs.into_iter().collect();
+                // « ab !motif » : nom contenant « ab », chemin ne contenant pas le motif.
+                let (name, neg, pat) = match needle.split_once(" !") {
+                    Some((n, p)) => (n, true, p),
+                    None => ("", false, needle),
+                };
+                let want: HashSet<EntryRef> = (1..v.slots() as u32)
+                    .filter(|&i| memmem::find(v.lower_name(i), name.as_bytes()).is_some())
+                    .filter(|&i| with_path(v, i, b'\\', |p| memmem::find(p, pat.as_bytes()).is_some()) != neg)
+                    .map(|i| EntryRef::new(0, i))
+                    .collect();
+                assert_eq!(got, want, "racine {root:?}, motif {needle:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn partial_sort_matches_full_sort() {
+        let idx = random_tree("C:", 20_000, 0xdead_beef_cafe_f00d);
+        for key in [SortKey::Name, SortKey::Path, SortKey::Size, SortKey::Mtime, SortKey::Ext, SortKey::Relevance] {
+            for desc in [false, true] {
+                let c = Compiled::new(&parse("a", Now(0)), &idx);
+                let opts = SearchOptions { sort: key, desc, include_hidden: true };
+                let cancel = AtomicBool::new(false);
+                let full = search(&idx, &c, &opts, &cancel).unwrap();
+                for first in [1, 7, 500] {
+                    let mut part = search_top(&idx, &c, &opts, &cancel, first).unwrap();
+                    assert_eq!(part.sorted, first);
+                    assert_eq!(part.refs[..first], full.refs[..first], "{key:?} {desc} {first}");
+                    for upto in [first + 1, 3_000, usize::MAX] {
+                        part.ensure_sorted(&idx, upto);
+                        let k = upto.min(full.refs.len());
+                        assert_eq!(part.refs[..k], full.refs[..k], "{key:?} {desc} {first} → {upto}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

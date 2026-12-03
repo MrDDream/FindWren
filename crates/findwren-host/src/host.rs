@@ -13,7 +13,8 @@ use findwren_core::dupes::{find_duplicates, DupMode, DupOptions, HashCache};
 use findwren_core::netshare::{self, Credentials};
 use findwren_core::query::{Kind, Query, Range};
 use findwren_core::{
-    parse, row, search, Category, Compiled, Engine, EngineEvent, Now, Row, SearchOptions, SearchResult, SortKey,
+    parse, row, search, search_top, Category, Compiled, Engine, EngineEvent, Now, Row, SearchOptions, SearchResult,
+    SortKey, FIRST_SORTED,
 };
 use parking_lot::{Mutex, RwLock};
 
@@ -35,7 +36,9 @@ pub struct Host {
     save_settings: SaveSettings,
     /// Aucun paramètre n'était enregistré au démarrage.
     fresh: AtomicBool,
-    results: RwLock<HashMap<String, TabResult>>,
+    /// Résultats par onglet ; le verrou propre à chaque onglet permet de compléter son tri sans
+    /// bloquer les autres.
+    results: RwLock<HashMap<String, Arc<Mutex<TabResult>>>>,
     cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
     dupes: Mutex<DupesSnapshot>,
     dupes_cancel: Mutex<Option<Arc<AtomicBool>>>,
@@ -314,7 +317,9 @@ impl Host {
             }
         };
 
-        let idx = self.engine.index.read();
+        // `read_recursive` : une écriture en attente (journal USN pendant l'enregistrement de
+        // l'index, qui lit la table pendant une seconde) ne fait pas patienter les recherches.
+        let idx = self.engine.index.read_recursive();
         let mut c = Compiled::new(&q, &idx);
         if let Some(e) = c.error.take() {
             return SearchResponse { error: Some(e), ..Default::default() };
@@ -323,7 +328,8 @@ impl Host {
             c = c.with_content_paths(p);
         }
         let opts = SearchOptions { sort: req.sort, desc: req.desc, include_hidden };
-        match search(&idx, &c, &opts, &cancel) {
+        // Seuls les premiers résultats sont triés ici ; la suite l'est quand on la demande.
+        match search_top(&idx, &c, &opts, &cancel, FIRST_SORTED) {
             None => SearchResponse { cancelled: true, ..Default::default() },
             Some(res) => {
                 drop(idx);
@@ -334,7 +340,8 @@ impl Host {
                     ..Default::default()
                 };
                 if !cancel.load(Ordering::Relaxed) {
-                    self.results.write().insert(req.tab.clone(), TabResult { res, highlight: c.highlight.clone() });
+                    let tr = TabResult { res, highlight: c.highlight.clone() };
+                    self.results.write().insert(req.tab.clone(), Arc::new(Mutex::new(tr)));
                 }
                 resp
             }
@@ -342,9 +349,9 @@ impl Host {
     }
 
     pub fn rows(&self, tab: &str, offset: usize, limit: usize) -> Vec<Row> {
-        let results = self.results.read();
-        let Some(r) = results.get(tab) else { return Vec::new() };
-        let idx = self.engine.index.read();
+        let Some(r) = self.results.read().get(tab).cloned() else { return Vec::new() };
+        let mut r = r.lock();
+        let idx = self.engine.index.read_recursive();
         // Index réorganisé depuis la recherche (volume relu, compactage) : les références ne sont
         // plus valables ; l'interface relance la recherche à la réception de « Changed ».
         if r.res.layout != idx.layout() {
@@ -354,6 +361,7 @@ impl Host {
         if offset >= end {
             return Vec::new();
         }
+        r.res.ensure_sorted(&idx, end);
         r.res.refs[offset..end].iter().filter_map(|e| row(&idx, *e, r.highlight.as_deref())).collect()
     }
 

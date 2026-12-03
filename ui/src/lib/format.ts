@@ -85,6 +85,25 @@ export function splitHighlight(name: string, hl: [number, number] | null): [stri
   return [name.slice(0, hl[0]), name.slice(hl[0], hl[1]), name.slice(hl[1])];
 }
 
+/** Appelle `fn` au plus une fois toutes les `ms` millisecondes, après un court regroupement des
+ *  appels rapprochés ; contrairement à `debounce`, un flot continu d'appels ne la repousse pas
+ *  indéfiniment. */
+export function throttle(fn: () => void, ms: number, group = 300): () => void {
+  let t: ReturnType<typeof setTimeout> | undefined;
+  let last = 0;
+  return () => {
+    if (t) return;
+    t = setTimeout(
+      () => {
+        t = undefined;
+        last = Date.now();
+        fn();
+      },
+      Math.max(group, last + ms - Date.now()),
+    );
+  };
+}
+
 export function debounce<A extends unknown[]>(fn: (...a: A) => void, ms: number): (...a: A) => void {
   let t: ReturnType<typeof setTimeout> | undefined;
   return (...a: A) => {

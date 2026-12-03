@@ -29,8 +29,12 @@
     const params = { query: tab.query, filters: { types: [], size: null, modified: null, within: null }, sort: tab.sort, desc: tab.desc };
     void store.indexVersion;
     const t = setTimeout(async () => {
-      if (await rs.run(params)) rows = await rs.all(3000);
-    }, 60);
+      const t0 = performance.now();
+      if (await rs.run(params)) {
+        rows = await rs.all(3000);
+        rs.lastMs = performance.now() - t0;
+      }
+    }, rs.delay(params, 60));
     return () => clearTimeout(t);
   });
 

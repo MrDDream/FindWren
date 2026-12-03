@@ -28,6 +28,7 @@
     void store.indexVersion;
     let stale = false;
     const t = setTimeout(async () => {
+      const t0 = performance.now();
       if (!(await rs.run(params)) || stale) return;
       // Chargement par tranches : la répartition porte sur tous les fichiers trouvés.
       const out: Row[] = [];
@@ -37,7 +38,9 @@
         out.push(...part);
       }
       if (!stale) all = out;
-    }, 60);
+      // Le coût du chargement compte pour espacer les relances dues aux changements de l'index.
+      rs.lastMs = performance.now() - t0;
+    }, rs.delay(params, 60));
     return () => {
       stale = true;
       clearTimeout(t);

@@ -87,6 +87,7 @@ const ROWS = FILES.map((f) => {
 });
 
 const results = new Map<string, typeof ROWS>();
+const virtualTotals = new Map<string, number>();
 
 function runSearch(req: { tab: string; query: string; filters: { types: Cat[]; size: string | null; within: string | null; kind?: string | null }; sort: string; desc: boolean }) {
   const t0 = performance.now();
@@ -100,6 +101,12 @@ function runSearch(req: { tab: string; query: string; filters: { types: Cat[]; s
     else if (tok.startsWith('chemin:')) paths.push(tok.slice(7));
     else words.push(tok);
   }
+  // « beaucoup » : 5 millions de résultats générés à la demande (essai des très longues listes).
+  if (words.includes('beaucoup')) {
+    virtualTotals.set(req.tab, 5_000_000);
+    return { total: 5_000_000, counts: { doc: 5_000_000 }, elapsedMs: 210, cancelled: false, contentUnavailable: false, error: null };
+  }
+  virtualTotals.delete(req.tab);
   let rows = ROWS.filter(
     (r) =>
       words.every((w) => r.name.toLowerCase().includes(w)) &&
@@ -238,6 +245,18 @@ mockIPC(
       case 'search':
         return runSearch(a.req as Parameters<typeof runSearch>[0]);
       case 'rows': {
+        const vt = virtualTotals.get(a.tab as string);
+        if (vt) {
+          const off = a.offset as number;
+          const n = Math.max(0, Math.min(a.limit as number, vt - off));
+          return Array.from({ length: n }, (_, k) => ({
+            ...ROWS[0],
+            id: off + k,
+            name: `fichier ${String(off + k).padStart(7, '0')}.txt`,
+            path: `C:\\Données\\fichier ${off + k}.txt`,
+            hl: null,
+          }));
+        }
         const rows = results.get(a.tab as string) ?? [];
         return rows.slice(a.offset as number, (a.offset as number) + (a.limit as number));
       }

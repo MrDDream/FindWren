@@ -21,6 +21,10 @@ export class ResultSet {
   /** Incrémenté à chaque page reçue : sert de dépendance aux rendus. */
   version = $state(0);
 
+  /** Durée de la dernière recherche complète (avec le chargement des lignes), en ms. */
+  lastMs = 0;
+  private lastAt = 0;
+  private lastKey = '';
   private gen = 0;
   private pages = new Map<number, Row[]>();
   private pending = new Set<number>();
@@ -29,8 +33,20 @@ export class ResultSet {
 
   constructor(public tab: string) {}
 
+  /** Délai avant de lancer la recherche `p` : `base` pour une nouvelle requête ; si seul l'index a
+   *  changé, les relances sont espacées selon leur coût (au moins 2 s, et 10 fois la dernière
+   *  durée) pour ne pas occuper la machine en continu sur un très gros index. */
+  delay(p: SearchParams, base: number): number {
+    const key = JSON.stringify(p);
+    const same = this.ready && key === this.lastKey;
+    this.lastKey = key;
+    if (!same) return base;
+    return Math.max(base, this.lastAt + Math.max(2000, this.lastMs * 10) - Date.now());
+  }
+
   async run(p: SearchParams): Promise<boolean> {
     const g = ++this.gen;
+    const t0 = performance.now();
     this.loading = true;
     try {
       const r = await api.search({
@@ -59,6 +75,8 @@ export class ResultSet {
       this.contentUnavailable = r.contentUnavailable;
       this.ready = true;
       this.version++;
+      this.lastMs = performance.now() - t0;
+      this.lastAt = Date.now();
       return true;
     } catch (e) {
       if (g === this.gen) this.error = String(e);

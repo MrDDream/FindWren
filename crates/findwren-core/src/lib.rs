@@ -24,4 +24,4 @@ pub use config::{EngineSettings, Paths, Settings};
 pub use engine::{Engine, EngineEvent, IndexStatus};
 pub use index::{EntryRef, Index};
 pub use query::{parse, Now, Query, UiFilters};
-pub use search::{row, search, Compiled, Row, SearchOptions, SearchResult, SortKey};
+pub use search::{row, search, search_top, Compiled, Row, SearchOptions, SearchResult, SortKey, FIRST_SORTED};

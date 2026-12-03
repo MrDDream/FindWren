@@ -49,13 +49,16 @@
     };
     void store.indexVersion;
     clearTimeout(debounceT);
-    debounceT = setTimeout(async () => {
-      const keepSel = rs.ready;
-      if (await rs.run(params)) {
-        if (!keepSel) sel = 0;
-        sel = Math.min(sel, Math.max(0, rs.total - 1));
-      }
-    }, 35);
+    debounceT = setTimeout(
+      async () => {
+        const keepSel = rs.ready;
+        if (await rs.run(params)) {
+          if (!keepSel) sel = 0;
+          sel = Math.min(sel, Math.max(0, rs.total - 1));
+        }
+      },
+      rs.delay(params, 35),
+    );
     return () => clearTimeout(debounceT);
   });
 
@@ -68,7 +71,7 @@
       sel = 0;
       anchor = 0;
       selected.clear();
-      if (scroller) scroller.scrollTop = 0;
+      setVirt(0);
     }
   });
 
@@ -89,29 +92,69 @@
   // ---------- Virtualisation ----------
   const gridCols = $derived(Math.max(1, Math.floor((viewW - 28 + 12) / (150 + 12))));
   const gridRowH = 176;
+  // Une page web ne peut pas dépasser ~33 millions de pixels de haut : au-delà de quelques
+  // centaines de milliers de résultats, la zone de défilement est plafonnée et la position réelle
+  // (« logique », `virt`) est mise à l'échelle. Les lignes sont placées par rapport à l'écran.
+  const MAX_PX = 10_000_000;
+  const fullH = $derived(tab.view === 'grid' ? Math.ceil(rs.total / gridCols) * gridRowH + 28 : rs.total * rowH);
+  const physH = $derived(Math.min(fullH, MAX_PX));
+  /** En-tête des colonnes (liste), au-dessus des lignes dans la zone de défilement. */
+  const headH = $derived(tab.view === 'grid' ? 0 : 38);
+  const scale = $derived(fullH > physH && physH + headH > viewH ? (fullH + headH - viewH) / (physH + headH - viewH) : 1);
+  /** Position de défilement logique (en pixels de la liste complète). */
+  let virt = $state(0);
+  /** Décalage à retirer des positions logiques pour obtenir des positions dans la zone réelle. */
+  const shift = $derived(virt - scrollTop);
+
+  function setVirt(v: number) {
+    virt = Math.max(0, Math.min(v, Math.max(0, fullH + headH - viewH)));
+    if (scroller) {
+      scroller.scrollTop = virt / scale;
+      scrollTop = scroller.scrollTop;
+    }
+  }
+
+  function onScroll(e: Event) {
+    const st = (e.currentTarget as HTMLElement).scrollTop;
+    scrollTop = st;
+    // Défilement venu de la barre (et non de `setVirt`) : la position logique suit.
+    if (scale === 1 || Math.abs(st - virt / scale) > 1) virt = st * scale;
+  }
+
+  /** Le focus va à la liste et non à la ligne cliquée : une ligne qui sort de l'écran est retirée
+   *  de la page, et le clavier (flèches, Début, Fin) ne répondrait plus. */
+  function keepFocus(e: FocusEvent) {
+    if ((e.target as HTMLElement).matches?.('.row, .cell')) scroller?.focus({ preventScroll: true });
+  }
+
+  /** Molette : avec une zone mise à l'échelle, on avance d'autant de pixels logiques. */
+  function onWheel(e: WheelEvent) {
+    if (scale === 1 || e.ctrlKey) return;
+    e.preventDefault();
+    const unit = e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? viewH : 1;
+    setVirt(virt + e.deltaY * unit);
+  }
+
   const range = $derived.by(() => {
     if (tab.view === 'grid') {
-      const first = Math.max(0, Math.floor(scrollTop / gridRowH) - 1);
-      const last = Math.ceil((scrollTop + viewH) / gridRowH) + 1;
+      const first = Math.max(0, Math.floor(virt / gridRowH) - 1);
+      const last = Math.ceil((virt + viewH) / gridRowH) + 1;
       return { start: first * gridCols, end: Math.min(rs.total, last * gridCols) };
     }
-    const start = Math.max(0, Math.floor(scrollTop / rowH) - 8);
-    const end = Math.min(rs.total, Math.ceil((scrollTop + viewH) / rowH) + 8);
+    const start = Math.max(0, Math.floor(virt / rowH) - 8);
+    const end = Math.min(rs.total, Math.ceil((virt + viewH) / rowH) + 8);
     return { start, end };
   });
   const indices = $derived(Array.from({ length: Math.max(0, range.end - range.start) }, (_, k) => range.start + k));
 
   function ensureVisible(i: number) {
     if (!scroller) return;
-    if (tab.view === 'grid') {
-      const top = Math.floor(i / gridCols) * gridRowH;
-      if (top < scroller.scrollTop) scroller.scrollTop = top;
-      else if (top + gridRowH > scroller.scrollTop + viewH) scroller.scrollTop = top + gridRowH - viewH;
-      return;
-    }
-    const top = i * rowH;
-    if (top < scroller.scrollTop) scroller.scrollTop = top;
-    else if (top + rowH > scroller.scrollTop + viewH - 38) scroller.scrollTop = top + rowH - viewH + 38;
+    const grid = tab.view === 'grid';
+    const h = grid ? gridRowH : rowH;
+    const top = grid ? Math.floor(i / gridCols) * gridRowH : i * rowH;
+    const bottomPad = grid ? 0 : 38;
+    if (top < virt) setVirt(top);
+    else if (top + h > virt + viewH - bottomPad) setVirt(top + h - viewH + bottomPad);
   }
 
   // ---------- Sélection ----------
@@ -643,7 +686,7 @@
             {/if}
           </div>
         {:else if tab.view === 'list'}
-          <div class="scroll" role="listbox" aria-label="Résultats" bind:this={scroller} bind:clientHeight={viewH} bind:clientWidth={viewW} onscroll={(e) => (scrollTop = e.currentTarget.scrollTop)}>
+          <div class="scroll" role="listbox" aria-label="Résultats" tabindex="-1" onfocusin={keepFocus} bind:this={scroller} bind:clientHeight={viewH} bind:clientWidth={viewW} onscroll={onScroll} onwheel={onWheel}>
             <div class="inner" style="min-width: {minWidth(cols)}px">
               <!-- svelte-ignore a11y_no_static_element_interactions -->
               <div
@@ -683,7 +726,7 @@
                   </div>
                 {/each}
               </div>
-              <div style="height: {rs.total * rowH}px; position: relative">
+              <div style="height: {physH}px; position: relative">
                 {#each indices as i (i)}
                   {@const r = (void rs.version, rs.row(i))}
                   <!-- svelte-ignore a11y_click_events_have_key_events -->
@@ -691,7 +734,7 @@
                     class="row"
                     class:on={isOn(i)}
                     class:cur={i === sel}
-                    style="top: {i * rowH}px; height: {rowH}px; grid-template-columns: {template}"
+                    style="top: {i * rowH - shift}px; height: {rowH}px; grid-template-columns: {template}"
                     role="option"
                     tabindex="-1"
                     aria-selected={isOn(i)}
@@ -728,8 +771,8 @@
             </div>
           </div>
         {:else}
-          <div class="scroll" role="listbox" aria-label="Résultats" bind:this={scroller} bind:clientHeight={viewH} bind:clientWidth={viewW} onscroll={(e) => (scrollTop = e.currentTarget.scrollTop)}>
-            <div style="height: {Math.ceil(rs.total / gridCols) * gridRowH + 28}px; position: relative">
+          <div class="scroll" role="listbox" aria-label="Résultats" tabindex="-1" onfocusin={keepFocus} bind:this={scroller} bind:clientHeight={viewH} bind:clientWidth={viewW} onscroll={onScroll} onwheel={onWheel}>
+            <div style="height: {physH}px; position: relative">
               {#each indices as i (i)}
                 {@const r = (void rs.version, rs.row(i))}
                 {@const col = i % gridCols}
@@ -743,7 +786,7 @@
                   tabindex="-1"
                   aria-selected={isOn(i)}
                   onmousedown={(e) => onPress(e, i)}
-                  style="top: {14 + line * gridRowH}px; left: calc(14px + {col} * ((100% - 28px - {(gridCols - 1) * 12}px) / {gridCols} + 12px)); width: calc((100% - 28px - {(gridCols - 1) * 12}px) / {gridCols})"
+                  style="top: {14 + line * gridRowH - shift}px; left: calc(14px + {col} * ((100% - 28px - {(gridCols - 1) * 12}px) / {gridCols} + 12px)); width: calc((100% - 28px - {(gridCols - 1) * 12}px) / {gridCols})"
                   onclick={(e) => onRowClick(e, i)}
                   ondblclick={() => r && openFile(r.path)}
                   oncontextmenu={(e) => onContext(e, i, r)}

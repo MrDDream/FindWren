@@ -1,7 +1,7 @@
 // État global de la fenêtre principale : onglets, paramètres, état de l'index.
 import { api, on, type ContentStatus, type Filters, type IndexStatus, type ServiceState, type Settings, type ShortcutError, type SideVolume, type SortKey } from './api';
 import { ACCENTS } from './filetypes';
-import { debounce } from './format';
+import { debounce, throttle } from './format';
 import { loadKeyboardLayout, shortcutLabel } from './keys';
 
 export type TabKind = 'home' | 'search' | 'captures' | 'big' | 'dupes' | 'settings';
@@ -64,9 +64,11 @@ class AppStore {
     api.tabsSave({ tabs: $state.snapshot(this.tabs), active: this.activeId }).catch(() => {});
   }, 800);
 
-  private bumpIndex = debounce(() => {
+  // L'index change en continu sous Windows (journal USN) : on relance les vues au plus une fois
+  // toutes les 2 s ; chaque vue espace encore selon le coût de sa recherche (`ResultSet.delay`).
+  private bumpIndex = throttle(() => {
     this.indexVersion++;
-  }, 700);
+  }, 2000);
 
   private refreshVolumes = debounce(async () => {
     try {
